@@ -4,10 +4,12 @@
 
 use crate::{
     Loopback, RunArgs, input_devices,
+    llm::{self, LlmSettings, Notes},
     meter::Meter,
     processes,
     record::{self, Recorder},
     speakr::{self, Upload},
+    transcribe::Transcript,
     tray::{self, Tray},
 };
 use eframe::egui;
@@ -19,6 +21,8 @@ struct Device {
     args: RunArgs,
     rec: Option<Recorder>, // before `live`: fields drop in order, so recording stops first
     done: Vec<std::path::PathBuf>, // finished recordings, collected by `App::logic`
+    transcript: Transcript, // of the current or last recording
+    notes: Notes,          // LLM topics/tasks + summary of that transcript
     live: Option<Loopback>,
 }
 
@@ -37,7 +41,7 @@ impl Device {
         }
     }
 
-    fn toggle_record(&mut self, dir: &str) -> Result<(), String> {
+    fn toggle_record(&mut self, dir: &str, lang: &str) -> Result<(), String> {
         if self.rec.is_some() {
             self.stop_recording();
             return Ok(());
@@ -46,9 +50,13 @@ impl Device {
             self.start()?;
         }
         let dev = self.live.as_ref().map_or(0, |l| l.dev_id);
+        self.transcript = Transcript::default();
+        self.notes = Notes::default();
         self.rec = Some(Recorder::start(
             dev,
             record::file_path(dir, &self.args.name),
+            lang.into(),
+            self.transcript.clone(),
         )?);
         Ok(())
     }
@@ -140,18 +148,22 @@ struct App {
     error: Option<String>,
     login_registered: bool,
     settings_open: bool,
-    perms: [Perm; 2],      // re-checked on every refresh
-    show_continuity: bool, // setting: list iPhone (Continuity) mics as inputs
-    dark: bool,            // setting: Dark vs Bright theme
-    record_dir: String,    // setting: where Record saves WAVs; `~` allowed
-    show_in: ShowIn,       // setting: Dock icon, menu bar icon, or both
-    tray: Option<Tray>,    // the menu bar icon, when shown
-    quitting: bool,        // Quit from the menu bar: let the close through
+    perms: [Perm; 3],        // re-checked on every refresh
+    show_continuity: bool,   // setting: list iPhone (Continuity) mics as inputs
+    dark: bool,              // setting: Dark vs Bright theme
+    record_dir: String,      // setting: where Record saves WAVs; `~` allowed
+    transcript_lang: String, // setting: live transcript locale id; "" = system language
+    show_in: ShowIn,         // setting: Dock icon, menu bar icon, or both
+    tray: Option<Tray>,      // the menu bar icon, when shown
+    quitting: bool,          // Quit from the menu bar: let the close through
     hotkeys: Option<Hotkeys>,
     capturing: Option<usize>, // device whose record shortcut is being typed
     shortcut_error: Option<String>, // from the last shortcut registration
     speakr: SpeakrSettings,
     speakr_token: String, // kept in the Keychain, not in eframe storage
+    llm: LlmSettings,
+    llm_key: String, // Keychain, like speakr_token
+    llm_key_dirty: bool,
     token_dirty: bool,
     to_upload: Vec<std::path::PathBuf>, // finished recordings waiting for the Upload? dialog
     upload: Option<Upload>,
@@ -199,6 +211,8 @@ const SHOW_CONTINUITY: &str = "show_continuity";
 const SILENCE_ALERT: &str = "silence_alert";
 const DARK: &str = "dark";
 const RECORD_DIR: &str = "record_dir";
+const TRANSCRIPT_LANG: &str = "transcript_lang";
+const LLM: &str = "llm";
 const SHOW_IN: &str = "show_in";
 const SPEAKR: &str = "speakr";
 
@@ -258,7 +272,7 @@ fn install_theme(ctx: &egui::Context) {
 
 pub fn run() -> Result<(), String> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([640.0, 440.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 520.0]),
         ..Default::default()
     };
     let creator: eframe::AppCreator = Box::new(|cc| {
@@ -279,6 +293,8 @@ pub fn run() -> Result<(), String> {
                 live: run.then(|| Loopback::create(&args).ok()).flatten(),
                 rec: None,
                 done: vec![],
+                transcript: Transcript::default(),
+                notes: Notes::default(),
                 args,
             })
             .collect();
@@ -304,6 +320,10 @@ pub fn run() -> Result<(), String> {
             .storage
             .and_then(|s| eframe::get_value(s, RECORD_DIR))
             .unwrap_or_else(|| "~/Music/recordr".into());
+        app.transcript_lang = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, TRANSCRIPT_LANG))
+            .unwrap_or_default();
         app.show_in = cc
             .storage
             .and_then(|s| eframe::get_value(s, SHOW_IN))
@@ -315,6 +335,11 @@ pub fn run() -> Result<(), String> {
             .and_then(|s| eframe::get_value(s, SPEAKR))
             .unwrap_or_default();
         app.speakr_token = speakr::load_token();
+        app.llm = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, LLM))
+            .unwrap_or_default();
+        app.llm_key = speakr::load_secret(llm::KEYCHAIN_SERVICE);
         install_theme(&cc.egui_ctx);
         cc.egui_ctx.set_theme(theme(app.dark));
         if app.devices.is_empty() {
@@ -532,6 +557,22 @@ impl App {
         }
     }
 
+    /// Refresh each device's LLM notes from its transcript. Runs in `logic`, so notes keep
+    /// up while the window is hidden.
+    fn update_notes(&mut self, ctx: &egui::Context) {
+        if !self.llm.enabled {
+            return;
+        }
+        let mut more = false;
+        for d in &mut self.devices {
+            let text = d.transcript.lock().unwrap().done().to_string();
+            more |= d.notes.tick(&self.llm, &self.llm_key, &text) || d.rec.is_some();
+        }
+        if more {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
     fn silence_dialog(&mut self, ctx: &egui::Context) {
         if !self.silence_prompt {
             return;
@@ -634,6 +675,8 @@ impl App {
             live: None,
             rec: None,
             done: vec![],
+            transcript: Transcript::default(),
+            notes: Notes::default(),
         });
         self.selected = self.devices.len() - 1;
     }
@@ -650,7 +693,7 @@ impl eframe::App for App {
                 if let Some(Err(e)) = self
                     .devices
                     .get_mut(i)
-                    .map(|d| d.toggle_record(&self.record_dir))
+                    .map(|d| d.toggle_record(&self.record_dir, &self.transcript_lang))
                 {
                     self.error = Some(e);
                 }
@@ -658,6 +701,7 @@ impl eframe::App for App {
         }
         self.collect_recordings(ctx);
         self.check_silence(ctx);
+        self.update_notes(ctx);
         self.handle_window(ctx);
     }
 
@@ -671,7 +715,12 @@ impl eframe::App for App {
         eframe::set_value(storage, SILENCE_ALERT, &self.silence_alert);
         eframe::set_value(storage, DARK, &self.dark);
         eframe::set_value(storage, RECORD_DIR, &self.record_dir);
+        eframe::set_value(storage, TRANSCRIPT_LANG, &self.transcript_lang);
         eframe::set_value(storage, SPEAKR, &self.speakr);
+        eframe::set_value(storage, LLM, &self.llm);
+        if std::mem::take(&mut self.llm_key_dirty) {
+            speakr::save_secret(llm::KEYCHAIN_SERVICE, &self.llm_key);
+        }
         if std::mem::take(&mut self.token_dirty) {
             speakr::save_token(&self.speakr_token);
         }
@@ -756,6 +805,12 @@ impl eframe::App for App {
                     "Ask to stop after 10 minutes of silence",
                 )
                 .on_hover_text("Low background noise (below about -40 dB) counts as silence.");
+                ui.horizontal(|ui| {
+                    ui.label("Transcript language");
+                    lang_picker(ui, &mut self.transcript_lang);
+                })
+                .response
+                .on_hover_text("Used from the next recording. The first time, macOS downloads the language's speech model.");
                 ui.add_space(16.0);
                 ui.strong("Speakr");
                 ui.checkbox(
@@ -783,6 +838,56 @@ impl eframe::App for App {
                         "Create a token in Speakr → Account Settings → API Tokens \
                          (the Recorder preset is enough). It's stored in your Keychain.",
                     );
+                });
+                ui.add_space(16.0);
+                ui.strong("Meeting notes (LLM)");
+                ui.checkbox(
+                    &mut self.llm.enabled,
+                    "Show topics, tasks and a summary while recording",
+                );
+                ui.add_enabled_ui(self.llm.enabled, |ui| {
+                    egui::Grid::new("llm").num_columns(2).show(ui, |ui| {
+                        ui.label("Provider");
+                        let before = self.llm.provider;
+                        egui::ComboBox::from_id_salt("provider")
+                            .selected_text(self.llm.provider.name())
+                            .show_ui(ui, |ui| {
+                                for p in llm::Provider::ALL {
+                                    ui.selectable_value(&mut self.llm.provider, p, p.name());
+                                }
+                            });
+                        if self.llm.provider != before {
+                            let (server, model) = self.llm.provider.defaults();
+                            (self.llm.server, self.llm.model) = (server.into(), model.into());
+                        }
+                        ui.end_row();
+                        ui.label("Server");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.llm.server)
+                                .hint_text("https://…/v1"),
+                        );
+                        ui.end_row();
+                        ui.label("Model");
+                        ui.text_edit_singleline(&mut self.llm.model);
+                        ui.end_row();
+                        if self.llm.provider.needs_key() {
+                            ui.label("API key");
+                            let r =
+                                ui.add(egui::TextEdit::singleline(&mut self.llm_key).password(true));
+                            self.llm_key_dirty |= r.changed();
+                            if r.lost_focus() && std::mem::take(&mut self.llm_key_dirty) {
+                                speakr::save_secret(llm::KEYCHAIN_SERVICE, &self.llm_key);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.weak(if self.llm.provider == llm::Provider::OllamaCloud {
+                        "Create a key at ollama.com → Settings → Keys. It's stored in your Keychain. \
+                         The transcript is sent to the provider every 20 seconds while you record."
+                    } else {
+                        "Any OpenAI-compatible chat API. The key is stored in your Keychain. \
+                         The transcript is sent to the provider every 20 seconds while you record."
+                    });
                 });
                 ui.add_space(16.0);
                 ui.strong("Command line");
@@ -829,6 +934,10 @@ impl eframe::App for App {
             return;
         }
 
+        if let Some(d) = self.devices.get(self.selected) {
+            notes_panel(ui, d, self.llm.enabled);
+            transcript_panel(ui, d, &mut self.transcript_lang);
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             let (mut delete, mut refresh) = (false, false);
             let many = self.devices.len() > 1;
@@ -843,6 +952,7 @@ impl eframe::App for App {
                 &mut self.capturing,
                 &self.shortcut_error,
             );
+            let transcript_lang = &self.transcript_lang;
             let Some(d) = self.devices.get_mut(self.selected) else {
                 return;
             };
@@ -896,7 +1006,7 @@ impl eframe::App for App {
                     .on_hover_text("Save the device's audio as an MP3 in the Settings folder.")
                     .clicked()
                 {
-                    *error = d.toggle_record(record_dir).err();
+                    *error = d.toggle_record(record_dir, transcript_lang).err();
                 }
                 // Closed apps are skipped by Loopback::create; say so.
                 let closed: Vec<String> = d
@@ -1054,6 +1164,110 @@ impl eframe::App for App {
 
 /// Open at login via SMAppService (macOS 13+). Only works from a .app bundle; no-op for `cargo run`.
 /// Returns whether it registered; false means try again next launch.
+/// The LLM's notes on the selected device's transcript, rightmost: topics and tasks on top
+/// (refreshed often), the summary below.
+fn notes_panel(ui: &mut egui::Ui, d: &Device, enabled: bool) {
+    egui::Panel::right("notes")
+        .resizable(true)
+        .default_size(340.0)
+        .show(ui, |ui| {
+            if !enabled {
+                ui.heading("Notes");
+                ui.weak("Set up an LLM in Settings to get topics, tasks and a summary while you record.");
+                return;
+            }
+            let half = ui.available_height() * 0.45;
+            let section = |ui: &mut egui::Ui, title: &str, note: &llm::Note, empty: &str| {
+                ui.horizontal(|ui| {
+                    ui.heading(title);
+                    if note.busy() {
+                        ui.spinner();
+                    }
+                });
+                if let Some(e) = &note.error {
+                    ui.colored_label(CINNABAR, e.as_str());
+                }
+                if note.text.is_empty() {
+                    ui.weak(empty);
+                } else {
+                    ui.label(note.text.as_str());
+                }
+            };
+            egui::ScrollArea::vertical()
+                .id_salt("topics")
+                .max_height(half)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    section(ui, "Topics & tasks", &d.notes.topics, "They show up a few seconds into the recording.")
+                });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("summary")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    section(ui, "Summary", &d.notes.summary, "Updated every minute and a half.")
+                });
+        });
+}
+
+// ponytail: a short fixed list; SpeechTranscriber.supportedLocales if people need more.
+const LANGS: [(&str, &str); 3] = [
+    ("", "System language"),
+    ("es-ES", "Español"),
+    ("en-US", "English"),
+];
+
+fn lang_name(id: &str) -> &'static str {
+    LANGS
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map_or("System language", |(_, n)| n)
+}
+
+fn lang_picker(ui: &mut egui::Ui, lang: &mut String) {
+    for (id, name) in LANGS {
+        ui.selectable_value(lang, id.to_string(), name);
+    }
+}
+
+/// The selected device's live transcript, on the right.
+fn transcript_panel(ui: &mut egui::Ui, d: &Device, lang: &mut String) {
+    egui::Panel::right("transcript")
+        .resizable(true)
+        .default_size(320.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Transcript");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // ponytail: the recognizer is set up when recording starts; switching live means restarting it.
+                    egui::ComboBox::from_id_salt("transcript_lang")
+                        .selected_text(lang_name(lang))
+                        .show_ui(ui, |ui| lang_picker(ui, lang))
+                        .response
+                        .on_hover_text("Language you speak. Applies from the next recording.");
+                });
+            });
+            let text = d.transcript.lock().unwrap().show();
+            if d.rec.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    if text.is_empty() {
+                        ui.weak(if d.rec.is_some() {
+                            "Listening…"
+                        } else {
+                            "Record to see a live transcript here."
+                        });
+                    } else {
+                        ui.label(text);
+                    }
+                });
+        });
+}
+
 fn register_login_item() -> bool {
     if !std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/")) {
         return false;
@@ -1347,13 +1561,18 @@ enum Perm {
 }
 
 /// (label, TCC service, System Settings pane) for each permission recordr needs.
-const PERMS: [(&str, &str, &str); 2] = [
+const PERMS: [(&str, &str, &str); 3] = [
     (
         "Audio Capture",
         "kTCCServiceAudioCapture",
         "Privacy_ScreenCapture",
     ),
     ("Microphone", "kTCCServiceMicrophone", "Privacy_Microphone"),
+    (
+        "Speech Recognition",
+        "kTCCServiceSpeechRecognition",
+        "Privacy_SpeechRecognition",
+    ),
 ];
 
 /// Asks TCC whether we hold `service`, without prompting.

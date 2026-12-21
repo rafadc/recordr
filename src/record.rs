@@ -21,7 +21,10 @@ use std::{
 use objc2_core_audio::*;
 use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
 
-use crate::{check, get};
+use crate::{
+    check, get,
+    transcribe::{Transcriber, Transcript},
+};
 
 pub struct Recorder {
     pub path: PathBuf,
@@ -38,7 +41,12 @@ pub struct Recorder {
 const SILENCE: f32 = 0.01;
 
 impl Recorder {
-    pub fn start(dev: AudioObjectID, path: PathBuf) -> Result<Self, String> {
+    pub fn start(
+        dev: AudioObjectID,
+        path: PathBuf,
+        lang: String,
+        text: Transcript,
+    ) -> Result<Self, String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -49,9 +57,13 @@ impl Recorder {
         let (started, heard) = (Instant::now(), Arc::new(AtomicU64::new(0)));
         let h = heard.clone();
         let writer = std::thread::spawn(move || {
+            let mut tr = Transcriber::new(rate, &lang, text);
             let rx = rx.into_iter().inspect(|s: &Vec<f32>| {
                 if s.iter().any(|v| v.abs() > SILENCE) {
                     h.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                }
+                if let Some(t) = &mut tr {
+                    t.feed(s);
                 }
             });
             if let Err(e) = write_mp3(file, rate as u32, rx) {
