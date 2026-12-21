@@ -1,0 +1,290 @@
+//! Live meeting notes: every so often, send the final transcript so far to an LLM and show
+//! (1) topics + assigned tasks, refreshed often, and (2) a running summary, refreshed less often.
+//! Any OpenAI-compatible chat API works (Ollama Cloud, local Ollama, OpenAI…). Like speakr.rs it
+//! runs the system `curl`, with the API key and the request going in through stdin, never argv.
+
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+
+pub const KEYCHAIN_SERVICE: &str = "recordr.llm";
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Provider {
+    OllamaCloud,
+    Ollama,
+    OpenAi,
+    Custom,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 4] = [Self::OllamaCloud, Self::Ollama, Self::OpenAi, Self::Custom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OllamaCloud => "Ollama Cloud",
+            Self::Ollama => "Ollama (local)",
+            Self::OpenAi => "OpenAI",
+            Self::Custom => "Other (OpenAI-compatible)",
+        }
+    }
+
+    /// (server, model) to start from; both stay editable.
+    pub fn defaults(self) -> (&'static str, &'static str) {
+        match self {
+            Self::OllamaCloud => ("https://ollama.com/v1", "deepseek-v4-flash"),
+            Self::Ollama => ("http://localhost:11434/v1", "gpt-oss:20b"),
+            Self::OpenAi => ("https://api.openai.com/v1", "gpt-4.1-mini"),
+            Self::Custom => ("", ""),
+        }
+    }
+
+    pub fn needs_key(self) -> bool {
+        self != Self::Ollama
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LlmSettings {
+    pub enabled: bool,
+    pub provider: Provider,
+    pub server: String,
+    pub model: String,
+}
+
+impl Default for LlmSettings {
+    fn default() -> Self {
+        let p = Provider::OllamaCloud;
+        let (server, model) = p.defaults();
+        LlmSettings {
+            enabled: false,
+            provider: p,
+            server: server.into(),
+            model: model.into(),
+        }
+    }
+}
+
+// ponytail: fixed cadence, whole transcript each time (an hour is ~15k tokens); summarize
+// incrementally if meetings get long enough to hit the model's context.
+const TOPICS_EVERY: Duration = Duration::from_secs(20);
+const SUMMARY_EVERY: Duration = Duration::from_secs(90);
+
+const TOPICS_PROMPT: &str = "You take live notes during a meeting. You get its transcript so far \
+(automatic speech recognition: expect mistakes, no speaker names). Reply in the language of the \
+transcript, in plain text, no markdown except '-' bullets, no preamble, exactly two sections:\n\
+a heading meaning 'Topics', then one short line per topic discussed, in order;\n\
+a blank line, a heading meaning 'Tasks', then one line per task someone took or was given: \
+'- Who: what (when, if said)'. Use '?' when it's unclear who. If there are none yet, say so in one line.";
+
+const SUMMARY_PROMPT: &str = "You write the running summary of a meeting from its transcript so \
+far (automatic speech recognition: expect mistakes, no speaker names). Reply in the language of \
+the transcript, in plain text, no markdown, no preamble: a few short paragraphs covering what was \
+discussed, the decisions taken and open questions. Stick to what was said.";
+
+/// One request in flight on a background thread.
+struct Job(Arc<Mutex<Option<Result<String, String>>>>);
+
+impl Job {
+    fn start(s: &LlmSettings, key: &str, system: &str, transcript: &str) -> Job {
+        let slot = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        let (url, key) = (
+            format!("{}/chat/completions", s.server.trim().trim_end_matches('/')),
+            key.to_string(),
+        );
+        let body = serde_json::json!({
+            "model": s.model.trim(),
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": transcript},
+            ],
+            "stream": false,
+        })
+        .to_string();
+        std::thread::spawn(move || {
+            *out.lock().unwrap() = Some(chat(&url, &key, &body));
+        });
+        Job(slot)
+    }
+
+    fn take(&self) -> Option<Result<String, String>> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+/// POST `body` to `url`; the reply's first message.
+fn chat(url: &str, key: &str, body: &str) -> Result<String, String> {
+    let mut child = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--fail-with-body",
+            "--max-time",
+            "120",
+            "-K",
+            "-",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    let mut config = String::from("header = \"Content-Type: application/json\"\n");
+    let key = key.trim().replace(['"', '\\', '\n'], "");
+    if !key.is_empty() {
+        config += &format!("header = \"Authorization: Bearer {key}\"\n");
+    }
+    config += &format!("data-binary = \"{}\"\n", quote(body));
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(config.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        // OpenAI-style APIs (and LiteLLM) explain the failure in error.message; else curl's own error.
+        let api = serde_json::from_str::<serde_json::Value>(&text).ok();
+        let msg = match api.as_ref().and_then(|v| v["error"]["message"].as_str()) {
+            Some(m) => m.to_string(),
+            None => format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stderr).trim(),
+                text.trim()
+            ),
+        };
+        return Err(msg.trim().chars().take(300).collect());
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("bad reply: {e}"))?;
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| format!("bad reply: {}", text.chars().take(200).collect::<String>()))
+}
+
+/// A string inside double quotes in a curl config file (compact JSON has no raw newlines).
+fn quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// One kind of note, refreshed when the transcript has grown and `every` has passed.
+#[derive(Default)]
+pub struct Note {
+    pub text: String,
+    pub error: Option<String>,
+    job: Option<Job>,
+    sent: Option<(Instant, usize)>, // when, and the transcript length then
+}
+
+impl Note {
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// True while there's something left to do (keep ticking).
+    fn tick(
+        &mut self,
+        every: Duration,
+        prompt: &str,
+        s: &LlmSettings,
+        key: &str,
+        transcript: &str,
+    ) -> bool {
+        if let Some(r) = self.job.as_ref().and_then(Job::take) {
+            self.job = None;
+            match r {
+                Ok(t) => (self.text, self.error) = (t, None),
+                Err(e) => self.error = Some(e),
+            }
+        }
+        let stale = self.sent.is_none_or(|(_, len)| transcript.len() > len);
+        if self.job.is_none() && stale && !transcript.trim().is_empty() {
+            if self.sent.is_none_or(|(at, _)| at.elapsed() >= every) {
+                self.job = Some(Job::start(s, key, prompt, transcript));
+                self.sent = Some((Instant::now(), transcript.len()));
+            }
+        }
+        self.job.is_some() || stale
+    }
+}
+
+#[derive(Default)]
+pub struct Notes {
+    pub topics: Note,
+    pub summary: Note,
+}
+
+impl Notes {
+    /// Call often (every frame is fine). True while it needs more calls.
+    pub fn tick(&mut self, s: &LlmSettings, key: &str, transcript: &str) -> bool {
+        let a = self
+            .topics
+            .tick(TOPICS_EVERY, TOPICS_PROMPT, s, key, transcript);
+        let b = self
+            .summary
+            .tick(SUMMARY_EVERY, SUMMARY_PROMPT, s, key, transcript);
+        a || b
+    }
+}
+
+#[test]
+fn chat_roundtrip() {
+    // A one-shot fake server: check what curl sent, answer like an OpenAI-compatible API.
+    use std::io::{BufRead, BufReader, Read};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(sock.try_clone().unwrap());
+        let (mut len, mut auth) = (0, String::new());
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let l = line.to_lowercase();
+            if let Some(v) = l.strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            if l.starts_with("authorization:") {
+                auth = line.trim().to_string();
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        r.read_exact(&mut body).unwrap();
+        let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reply = serde_json::json!({"choices": [{"message": {"content": format!(" {} ", req["messages"][1]["content"].as_str().unwrap())}}]}).to_string();
+        write!(
+            sock,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        (auth, req["model"].as_str().unwrap().to_string())
+    });
+    let s = LlmSettings {
+        enabled: true,
+        provider: Provider::Custom,
+        server: format!("http://127.0.0.1:{port}/v1/"),
+        model: "m".into(),
+    };
+    let transcript = "Dijo \"hola\" y C:\\ruta\nnueva línea ✓";
+    let job = Job::start(&s, "sk-1", "sys", transcript);
+    let got = loop {
+        if let Some(r) = job.take() {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(got.unwrap(), transcript); // came back intact, trimmed
+    assert_eq!(
+        server.join().unwrap(),
+        ("Authorization: Bearer sk-1".into(), "m".into())
+    );
+}

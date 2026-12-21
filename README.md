@@ -34,6 +34,10 @@ Open recordr from Applications, Spotlight, or Raycast. The first time you open i
 3. **Start it.** Click **▶ Start**. The device appears as an input in every app. To change its sources, stop it first.
 4. **Record it (optional).** Click **● Record** to save the device's audio as an MP3 file (stereo, 128 kbps; microphones are mixed in). It starts the device if it isn't running. While it records, the button shows the elapsed time (**■ Stop recording 12:34**). Click it to finish the file. To record from any app, click **Record shortcut → Set…** and press a key combination with ⌘, ⌃ or ⌥. Each device has its own shortcut, and it works even while recordr is hidden. Recordings go to `~/Music/recordr` as `YYYY-MM-DD-hh.mm.ss-<device-name>.mp3`; change the folder in Settings. If every recording stays silent for 10 minutes, recordr shows a notification and asks whether to stop recording. If you stop it and Speakr is on, it then asks whether to upload the file.
 
+   While it records, the **Transcript** panel on the right shows a live transcript of the selected device, word by word. It runs on your Mac with Apple's speech recognition (macOS 26 or later; older versions use the previous recognizer, which is less accurate). Pick the language you speak in the panel's language menu (or in Settings); the first time, macOS downloads that language's model. The transcript isn't saved yet.
+
+   With **Meeting notes** on in Settings, the **Notes** panel on the far right asks an LLM about the transcript as you go: the topics discussed and the tasks assigned (refreshed every 20 seconds) on top, and a running summary (every 90 seconds) below. It keeps updating while recordr is hidden.
+
 Each tile shows live L/R level bars, so you can see what's making sound. The meters run while the window is visible, and macOS shows its recording indicators during that time. They stop when you minimize the window.
 
 Selected apps that aren't running show up under **Closed apps**, and **⚠ Not running** appears next to the Record button. They're skipped when the device starts. Click one to remove it from the device.
@@ -45,15 +49,18 @@ Devices and their sources are saved. Devices that were running when you quit sta
 To open settings, click **⚙ Settings** at the bottom of the sidebar.
 - **Show in**: **Dock and menu bar** (default), **Dock only**, or **Menu bar only**. The menu bar icon is recordr's loop, and it turns into a red dot while a device records. Click it to show or hide recordr; right-click it for **Open recordr** and **Quit recordr**. While the menu bar icon is shown, closing the window hides recordr instead of quitting, and your devices keep running.
 - **Recordings → Folder**: where **● Record** saves files. The default is `~/Music/recordr`.
+- **Recordings → Transcript language**: System (default), Español or English. It applies from the next recording.
 - **Recordings → Ask to stop after 10 minutes of silence**: on by default. Low background noise (below about -40 dB) still counts as silence.
+- **Meeting notes (LLM)**: off by default. Pick a provider: **Ollama Cloud** (create a key at ollama.com → Settings → Keys), **Ollama (local)**, **OpenAI**, or any other OpenAI-compatible server. The server and model are filled in for you and can be changed. The key is stored in your Keychain. While you record, the transcript is sent to that provider.
 - **Speakr**: upload recordings to your [Speakr](https://github.com/murtaza-nasir/speakr) server for transcription. Turn it on, then enter the server URL and an API token. Create the token in Speakr → Account Settings → API Tokens; the Recorder preset is enough. recordr stores the token in your Keychain. Each time a recording stops, recordr asks whether to upload it. **Delete the local file after a successful upload** is remembered, and the file is deleted only when the upload succeeds. If you skip, cancel, or the upload fails, the file stays.
 - **Show Continuity sources** (off by default): lists your iPhone's microphone as an input. iPhone and Bluetooth microphones never get a level meter, because opening them wakes the iPhone or switches AirPods to call quality.
 
 ## Permissions
 
-macOS asks for two permissions the first time recordr needs them:
+macOS asks for these permissions the first time recordr needs them:
 - **Audio Capture**, to capture app audio. If your devices are silent, check System Settings → Privacy & Security → Screen & System Audio Recording.
 - **Microphone**, for input levels and for mixing in microphones.
+- **Speech Recognition**, for the live transcript, only on macOS before 26.
 
 **⚙ Settings → Permissions** shows whether each one is granted. If one is missing, the sidebar shows **⚠ Settings** and the device page shows a warning. Use **Open System Settings** to grant it, then relaunch recordr.
 

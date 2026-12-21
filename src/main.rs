@@ -6,9 +6,11 @@
 // ponytail: taps over an AudioServerPlugIn driver; a driver only matters if you need <14.2 support.
 
 mod gui;
+mod llm;
 mod meter;
 mod record;
 mod speakr;
+mod transcribe;
 mod tray;
 
 use std::{ffi::c_void, ptr::NonNull, sync::mpsc};

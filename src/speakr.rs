@@ -87,8 +87,17 @@ impl Upload {
 }
 
 pub fn load_token() -> String {
+    load_secret(KEYCHAIN_SERVICE)
+}
+
+pub fn save_token(token: &str) {
+    save_secret(KEYCHAIN_SERVICE, token)
+}
+
+/// A password from the login Keychain ("" if none).
+pub fn load_secret(service: &str) -> String {
     Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
+        .args(["find-generic-password", "-s", service, "-w"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -98,18 +107,19 @@ pub fn load_token() -> String {
 
 // ponytail: `security -w <token>` puts the token on argv for an instant (same-user `ps` only);
 // the Security framework API avoids that if it ever matters.
-pub fn save_token(token: &str) {
+/// Store (or with "" delete) a password in the login Keychain.
+pub fn save_secret(service: &str, token: &str) {
     let mut cmd = Command::new("/usr/bin/security");
     if token.is_empty() {
-        cmd.args(["delete-generic-password", "-s", KEYCHAIN_SERVICE]);
+        cmd.args(["delete-generic-password", "-s", service]);
     } else {
         cmd.args([
             "add-generic-password",
             "-U",
             "-s",
-            KEYCHAIN_SERVICE,
+            service,
             "-a",
-            "speakr",
+            "recordr",
             "-w",
         ])
         .arg(token);

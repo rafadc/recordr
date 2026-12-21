@@ -10,7 +10,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   release:
-    runs-on: macos-latest # ponytail: Apple Silicon only; add an x86_64 target + lipo if Intel Macs matter
+    # macos-26: swift/Transcriber.swift needs the macOS 26 SDK (SpeechAnalyzer).
+    runs-on: macos-26 # ponytail: Apple Silicon only; add an x86_64 target + lipo if Intel Macs matter
     steps:
       - uses: actions/checkout@v4
       - run: RECORDR_SIGN=- ./bundle.sh --dmg

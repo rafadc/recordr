@@ -22,6 +22,8 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>recordr shows input levels and mixes microphones into virtual devices.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>recordr shows a live transcript of what you record.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>recordr routes app audio into a virtual input device.</string>
 </dict>
