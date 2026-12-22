@@ -54,7 +54,7 @@ Regenerate the icon after editing `assets/icon.svg`: `assets/make-icon.sh` (writ
   - Older macOS: `Legacy` = `SFSpeechRecognizer` (needs `NSSpeechRecognitionUsageDescription` + the Speech Recognition permission); requests restart on final/error, at most every 2 s.
   - `cargo test transcribes_speech -- --ignored --nocapture` runs real `say` speech through it.
   - Building needs Xcode with the macOS 26 SDK (CI: `macos-26`).
-- **`src/llm.rs`**: the notes (`notes_view`). `Notes::tick`, called from `App::update_notes` in `logic` (so it runs hidden), sends the transcript's final text (`Text::done`) to an OpenAI-compatible `/chat/completions` (Ollama Cloud, local Ollama, OpenAI, custom). There are two `Note`s: topics + tasks every 20 s and the summary every 90 s, each only when the transcript grew. Each request runs the system `curl` on a thread. The key and the JSON body go in through a curl config on stdin (`-K -`), never argv. The key is stored in the Keychain under `recordr.llm` (`speakr::load_secret`/`save_secret`). `chat_roundtrip` tests against an in-process fake server.
+- **`src/llm.rs`**: the notes (`notes_view`). `Notes::tick`, called from `App::update_notes` in `logic` (so it runs hidden), sends the transcript's final text (`Text::done`) to an OpenAI-compatible `/chat/completions` (Ollama Cloud, local Ollama, OpenAI, custom). There are two `Note`s: `points` every 20 s (key ideas + tasks as JSON, parsed by `Points::parse`, which takes the outermost `{…}` and falls back to raw text in the UI) and the summary every 90 s, each only when the transcript grew. Each request runs the system `curl` on a thread. The key and the JSON body go in through a curl config on stdin (`-K -`), never argv. The key is stored in the Keychain under `recordr.llm` (`speakr::load_secret`/`save_secret`). `chat_roundtrip` tests against an in-process fake server.
 - **`src/tray.rs`**: the menu bar icon (`NSStatusItem`) and the Dock activation policy (Regular vs Accessory).
   - Left click shows/hides the app. Right or ctrl click attaches the menu just for that click (`setMenu` + `performClick`), then detaches it.
   - The button and menu items target a `define_class!` object. egui runs no frames while the app is hidden, so **Open** unhides the app from Objective-C directly. **Quit** also shows the window, then sets a flag that `App::handle_window` turns into a normal close, so eframe saves state.
@@ -73,7 +73,7 @@ Regenerate the icon after editing `assets/icon.svg`: `assets/make-icon.sh` (writ
   - On launch:
     - Devices that were running at quit restart.
     - The app registers itself as a login item once through `SMAppService`, only when running from a `.app`.
-  - Pages: **Live room** (`App::live_room`, the default on launch: transcript + notes of the recording device, else `selected`), a device's setup, or Settings (`live_room` / `settings_open` flags; Settings wins).
+  - Pages: **Live room** (`App::live_room`, the default on launch: notes of the recording device, else `selected`, in the middle; raw transcript in a right panel, collapsed on launch via `transcript_open`, not persisted), a device's setup, or Settings (`live_room` / `settings_open` flags; Settings wins).
   - Sources render as icon tiles:
     - App names and icons come from `NSRunningApplication`. For a helper process, the bundle id is trimmed to find its parent app.
     - Input icons are SF Symbols picked by Core Audio transport type, then tinted.
