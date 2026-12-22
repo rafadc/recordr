@@ -148,14 +148,15 @@ struct App {
     error: Option<String>,
     login_registered: bool,
     settings_open: bool,
-    perms: [Perm; 3],        // re-checked on every refresh
-    show_continuity: bool,   // setting: list iPhone (Continuity) mics as inputs
-    dark: bool,              // setting: Dark vs Bright theme
-    record_dir: String,      // setting: where Record saves WAVs; `~` allowed
+    live_room: bool, // the Live room page (transcript + notes) instead of a device's setup
+    perms: [Perm; 3], // re-checked on every refresh
+    show_continuity: bool, // setting: list iPhone (Continuity) mics as inputs
+    dark: bool,      // setting: Dark vs Bright theme
+    record_dir: String, // setting: where Record saves WAVs; `~` allowed
     transcript_lang: String, // setting: live transcript locale id; "" = system language
-    show_in: ShowIn,         // setting: Dock icon, menu bar icon, or both
-    tray: Option<Tray>,      // the menu bar icon, when shown
-    quitting: bool,          // Quit from the menu bar: let the close through
+    show_in: ShowIn, // setting: Dock icon, menu bar icon, or both
+    tray: Option<Tray>, // the menu bar icon, when shown
+    quitting: bool,  // Quit from the menu bar: let the close through
     hotkeys: Option<Hotkeys>,
     capturing: Option<usize>, // device whose record shortcut is being typed
     shortcut_error: Option<String>, // from the last shortcut registration
@@ -272,7 +273,7 @@ fn install_theme(ctx: &egui::Context) {
 
 pub fn run() -> Result<(), String> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 520.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 560.0]),
         ..Default::default()
     };
     let creator: eframe::AppCreator = Box::new(|cc| {
@@ -328,6 +329,7 @@ pub fn run() -> Result<(), String> {
             .storage
             .and_then(|s| eframe::get_value(s, SHOW_IN))
             .unwrap_or_default();
+        app.live_room = true; // devices are for setting up; the Live room is the everyday view
         app.apply_show_in(&cc.egui_ctx);
         app.hotkeys = Hotkeys::new(&cc.egui_ctx);
         app.speakr = cc
@@ -665,6 +667,49 @@ impl App {
         }
     }
 
+    /// Transcript on the left, LLM notes (topics and tasks over the summary) on the right, for
+    /// the device that's recording (else the last one selected).
+    fn live_room(&mut self, ui: &mut egui::Ui) {
+        let i = self
+            .devices
+            .iter()
+            .position(|d| d.rec.is_some())
+            .unwrap_or(self.selected);
+        let Some(d) = self.devices.get_mut(i) else {
+            return;
+        };
+        let (enabled, lang, dir, error) = (
+            self.llm.enabled,
+            &mut self.transcript_lang,
+            &self.record_dir,
+            &mut self.error,
+        );
+        let half = ui.available_width() * 0.45;
+        egui::Panel::right("notes")
+            .resizable(true)
+            .default_size(half)
+            .show(ui, |ui| notes_view(ui, d, enabled));
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(&d.args.name);
+                record_button(ui, d, dir, lang, error);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // ponytail: the recognizer is set up when recording starts; switching live means restarting it.
+                    egui::ComboBox::from_id_salt("transcript_lang")
+                        .selected_text(lang_name(lang))
+                        .show_ui(ui, |ui| lang_picker(ui, lang))
+                        .response
+                        .on_hover_text("Language you speak. Applies from the next recording.");
+                });
+            });
+            if let Some(e) = error.as_deref() {
+                ui.colored_label(CINNABAR, e);
+            }
+            ui.separator();
+            transcript_view(ui, d);
+        });
+    }
+
     fn add_device(&mut self) {
         let name = format!("Loopback Audio {}", self.devices.len() + 1);
         self.devices.push(Device {
@@ -735,22 +780,28 @@ impl eframe::App for App {
             .resizable(false)
             .exact_size(180.0)
             .show(ui, |ui| {
+                let room = self.live_room && !self.settings_open;
+                if ui.selectable_label(room, "◉ Live room").clicked() {
+                    self.live_room = true;
+                    self.settings_open = false;
+                }
+                ui.separator();
                 ui.heading("Devices");
                 for (i, d) in self.devices.iter().enumerate() {
                     let dot = if d.live.is_some() { "● " } else { "○ " };
-                    let current = i == self.selected && !self.settings_open;
+                    let current = i == self.selected && !self.settings_open && !self.live_room;
                     if ui
                         .selectable_label(current, format!("{dot}{}", d.args.name))
                         .clicked()
                     {
                         self.selected = i;
-                        self.settings_open = false;
+                        (self.settings_open, self.live_room) = (false, false);
                     }
                 }
                 ui.separator();
                 if ui.button("+ New device").clicked() {
                     self.add_device();
-                    self.settings_open = false;
+                    (self.settings_open, self.live_room) = (false, false);
                 }
                 let missing = self.perms.contains(&Perm::Denied);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -934,9 +985,9 @@ impl eframe::App for App {
             return;
         }
 
-        if let Some(d) = self.devices.get(self.selected) {
-            notes_panel(ui, d, self.llm.enabled);
-            transcript_panel(ui, d, &mut self.transcript_lang);
+        if self.live_room {
+            self.live_room(ui);
+            return;
         }
         egui::CentralPanel::default().show(ui, |ui| {
             let (mut delete, mut refresh) = (false, false);
@@ -990,24 +1041,7 @@ impl eframe::App for App {
                         *error = Some(e);
                     }
                 }
-                let recording = d.rec.is_some();
-                let label = match &d.rec {
-                    Some(r) => {
-                        ui.ctx().request_repaint_after(Duration::from_secs(1)); // tick the timer
-                        format!("■ Stop recording  {}", clock(r.elapsed()))
-                    }
-                    None => "● Record".into(),
-                };
-                let button =
-                    egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
-                        .fill(if recording { CINNABAR } else { TANGERINE });
-                if ui
-                    .add(button)
-                    .on_hover_text("Save the device's audio as an MP3 in the Settings folder.")
-                    .clicked()
-                {
-                    *error = d.toggle_record(record_dir, transcript_lang).err();
-                }
+                record_button(ui, d, record_dir, transcript_lang, error);
                 // Closed apps are skipped by Loopback::create; say so.
                 let closed: Vec<String> = d
                     .args
@@ -1164,49 +1198,54 @@ impl eframe::App for App {
 
 /// Open at login via SMAppService (macOS 13+). Only works from a .app bundle; no-op for `cargo run`.
 /// Returns whether it registered; false means try again next launch.
-/// The LLM's notes on the selected device's transcript, rightmost: topics and tasks on top
-/// (refreshed often), the summary below.
-fn notes_panel(ui: &mut egui::Ui, d: &Device, enabled: bool) {
-    egui::Panel::right("notes")
-        .resizable(true)
-        .default_size(340.0)
-        .show(ui, |ui| {
-            if !enabled {
-                ui.heading("Notes");
-                ui.weak("Set up an LLM in Settings to get topics, tasks and a summary while you record.");
-                return;
+/// The LLM's notes on a device's transcript: topics and tasks on top (refreshed often),
+/// the summary below.
+fn notes_view(ui: &mut egui::Ui, d: &Device, enabled: bool) {
+    if !enabled {
+        ui.heading("Notes");
+        ui.weak("Set up an LLM in Settings to get topics, tasks and a summary while you record.");
+        return;
+    }
+    let half = ui.available_height() * 0.45;
+    let section = |ui: &mut egui::Ui, title: &str, note: &llm::Note, empty: &str| {
+        ui.horizontal(|ui| {
+            ui.heading(title);
+            if note.busy() {
+                ui.spinner();
             }
-            let half = ui.available_height() * 0.45;
-            let section = |ui: &mut egui::Ui, title: &str, note: &llm::Note, empty: &str| {
-                ui.horizontal(|ui| {
-                    ui.heading(title);
-                    if note.busy() {
-                        ui.spinner();
-                    }
-                });
-                if let Some(e) = &note.error {
-                    ui.colored_label(CINNABAR, e.as_str());
-                }
-                if note.text.is_empty() {
-                    ui.weak(empty);
-                } else {
-                    ui.label(note.text.as_str());
-                }
-            };
-            egui::ScrollArea::vertical()
-                .id_salt("topics")
-                .max_height(half)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    section(ui, "Topics & tasks", &d.notes.topics, "They show up a few seconds into the recording.")
-                });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("summary")
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    section(ui, "Summary", &d.notes.summary, "Updated every minute and a half.")
-                });
+        });
+        if let Some(e) = &note.error {
+            ui.colored_label(CINNABAR, e.as_str());
+        }
+        if note.text.is_empty() {
+            ui.weak(empty);
+        } else {
+            ui.label(note.text.as_str());
+        }
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("topics")
+        .max_height(half)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            section(
+                ui,
+                "Topics & tasks",
+                &d.notes.topics,
+                "They show up a few seconds into the recording.",
+            )
+        });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("summary")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            section(
+                ui,
+                "Summary",
+                &d.notes.summary,
+                "Updated every minute and a half.",
+            )
         });
 }
 
@@ -1230,41 +1269,52 @@ fn lang_picker(ui: &mut egui::Ui, lang: &mut String) {
     }
 }
 
-/// The selected device's live transcript, on the right.
-fn transcript_panel(ui: &mut egui::Ui, d: &Device, lang: &mut String) {
-    egui::Panel::right("transcript")
-        .resizable(true)
-        .default_size(320.0)
+/// Start/stop recording `d`, showing how long it has been recording.
+fn record_button(
+    ui: &mut egui::Ui,
+    d: &mut Device,
+    dir: &str,
+    lang: &str,
+    error: &mut Option<String>,
+) {
+    let recording = d.rec.is_some();
+    let label = match &d.rec {
+        Some(r) => {
+            ui.ctx().request_repaint_after(Duration::from_secs(1)); // tick the timer
+            format!("■ Stop recording  {}", clock(r.elapsed()))
+        }
+        None => "● Record".into(),
+    };
+    let button = egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
+        .fill(if recording { CINNABAR } else { TANGERINE });
+    if ui
+        .add(button)
+        .on_hover_text("Save the device's audio as an MP3 in the Settings folder.")
+        .clicked()
+    {
+        *error = d.toggle_record(dir, lang).err();
+    }
+}
+
+/// A device's live transcript, following the newest words.
+fn transcript_view(ui: &mut egui::Ui, d: &Device) {
+    let text = d.transcript.lock().unwrap().show();
+    if d.rec.is_some() {
+        ui.ctx().request_repaint_after(Duration::from_millis(300));
+    }
+    egui::ScrollArea::vertical()
+        .stick_to_bottom(true)
+        .auto_shrink(false)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Transcript");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // ponytail: the recognizer is set up when recording starts; switching live means restarting it.
-                    egui::ComboBox::from_id_salt("transcript_lang")
-                        .selected_text(lang_name(lang))
-                        .show_ui(ui, |ui| lang_picker(ui, lang))
-                        .response
-                        .on_hover_text("Language you speak. Applies from the next recording.");
+            if text.is_empty() {
+                ui.weak(if d.rec.is_some() {
+                    "Listening…"
+                } else {
+                    "Record to see a live transcript here."
                 });
-            });
-            let text = d.transcript.lock().unwrap().show();
-            if d.rec.is_some() {
-                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            } else {
+                ui.label(text);
             }
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    if text.is_empty() {
-                        ui.weak(if d.rec.is_some() {
-                            "Listening…"
-                        } else {
-                            "Record to see a live transcript here."
-                        });
-                    } else {
-                        ui.label(text);
-                    }
-                });
         });
 }
 
