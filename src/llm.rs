@@ -1,5 +1,5 @@
 //! Live meeting notes: every so often, send the final transcript so far to an LLM and show
-//! (1) topics + assigned tasks, refreshed often, and (2) a running summary, refreshed less often.
+//! (1) key ideas + assigned tasks (as JSON), refreshed often, and (2) a running summary, refreshed less often.
 //! Any OpenAI-compatible chat API works (Ollama Cloud, local Ollama, OpenAI…). Like speakr.rs it
 //! runs the system `curl`, with the API key and the request going in through stdin, never argv.
 
@@ -72,20 +72,45 @@ impl Default for LlmSettings {
 
 // ponytail: fixed cadence, whole transcript each time (an hour is ~15k tokens); summarize
 // incrementally if meetings get long enough to hit the model's context.
-const TOPICS_EVERY: Duration = Duration::from_secs(20);
+const POINTS_EVERY: Duration = Duration::from_secs(20);
 const SUMMARY_EVERY: Duration = Duration::from_secs(90);
 
-const TOPICS_PROMPT: &str = "You take live notes during a meeting. You get its transcript so far \
-(automatic speech recognition: expect mistakes, no speaker names). Reply in the language of the \
-transcript, in plain text, no markdown except '-' bullets, no preamble, exactly two sections:\n\
-a heading meaning 'Topics', then one short line per topic discussed, in order;\n\
-a blank line, a heading meaning 'Tasks', then one line per task someone took or was given: \
-'- Who: what (when, if said)'. Use '?' when it's unclear who. If there are none yet, say so in one line.";
+const POINTS_PROMPT: &str = "You take live notes during a meeting. You get its transcript so far \
+(automatic speech recognition: expect mistakes, no speaker names). Reply with only a JSON object, \
+no markdown fences, no preamble, written in the language of the transcript:\n\
+{\"key_ideas\": [\"one short line per key idea, decision or topic, in order\"], \
+\"tasks\": [{\"who\": \"who took or was given it, '?' if unclear\", \"what\": \"the task\", \
+\"when\": \"deadline if said, else empty\"}]}\n\
+Use empty lists when there is nothing yet. Stick to what was said.";
 
 const SUMMARY_PROMPT: &str = "You write the running summary of a meeting from its transcript so \
 far (automatic speech recognition: expect mistakes, no speaker names). Reply in the language of \
 the transcript, in plain text, no markdown, no preamble: a few short paragraphs covering what was \
 discussed, the decisions taken and open questions. Stick to what was said.";
+
+/// Key ideas and tasks, parsed from the `points` note's JSON reply.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Points {
+    pub key_ideas: Vec<String>,
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub who: String,
+    pub what: String,
+    pub when: String,
+}
+
+impl Points {
+    /// Models sometimes wrap the JSON in fences or prose: take the outermost `{…}`.
+    pub fn parse(reply: &str) -> Option<Points> {
+        let (a, b) = (reply.find('{')?, reply.rfind('}')?);
+        serde_json::from_str(reply.get(a..=b)?).ok()
+    }
+}
 
 /// One request in flight on a background thread.
 struct Job(Arc<Mutex<Option<Result<String, String>>>>);
@@ -215,7 +240,7 @@ impl Note {
 
 #[derive(Default)]
 pub struct Notes {
-    pub topics: Note,
+    pub points: Note,
     pub summary: Note,
 }
 
@@ -223,8 +248,8 @@ impl Notes {
     /// Call often (every frame is fine). True while it needs more calls.
     pub fn tick(&mut self, s: &LlmSettings, key: &str, transcript: &str) -> bool {
         let a = self
-            .topics
-            .tick(TOPICS_EVERY, TOPICS_PROMPT, s, key, transcript);
+            .points
+            .tick(POINTS_EVERY, POINTS_PROMPT, s, key, transcript);
         let b = self
             .summary
             .tick(SUMMARY_EVERY, SUMMARY_PROMPT, s, key, transcript);
@@ -287,4 +312,15 @@ fn chat_roundtrip() {
         server.join().unwrap(),
         ("Authorization: Bearer sk-1".into(), "m".into())
     );
+}
+
+#[test]
+fn parses_points() {
+    let p = Points::parse("```json\n{\"key_ideas\": [\"Budget\"], \"tasks\": [{\"who\": \"Ana\", \"what\": \"Send it\"}]}\n```").unwrap();
+    assert_eq!(p.key_ideas, ["Budget"]);
+    assert_eq!(
+        (p.tasks[0].who.as_str(), p.tasks[0].when.as_str()),
+        ("Ana", "")
+    );
+    assert!(Points::parse("no json").is_none());
 }

@@ -149,6 +149,7 @@ struct App {
     login_registered: bool,
     settings_open: bool,
     live_room: bool, // the Live room page (transcript + notes) instead of a device's setup
+    transcript_open: bool, // the Live room's raw transcript panel; collapsed on launch
     perms: [Perm; 3], // re-checked on every refresh
     show_continuity: bool, // setting: list iPhone (Continuity) mics as inputs
     dark: bool,      // setting: Dark vs Bright theme
@@ -667,8 +668,8 @@ impl App {
         }
     }
 
-    /// Transcript on the left, LLM notes (topics and tasks over the summary) on the right, for
-    /// the device that's recording (else the last one selected).
+    /// The LLM's notes (key ideas, tasks, summary) in the middle, the raw transcript in a
+    /// collapsible right panel, for the device that's recording (else the last one selected).
     fn live_room(&mut self, ui: &mut egui::Ui) {
         let i = self
             .devices
@@ -678,35 +679,56 @@ impl App {
         let Some(d) = self.devices.get_mut(i) else {
             return;
         };
-        let (enabled, lang, dir, error) = (
+        let (enabled, lang, dir, error, open) = (
             self.llm.enabled,
             &mut self.transcript_lang,
             &self.record_dir,
             &mut self.error,
+            &mut self.transcript_open,
         );
-        let half = ui.available_width() * 0.45;
-        egui::Panel::right("notes")
-            .resizable(true)
-            .default_size(half)
-            .show(ui, |ui| notes_view(ui, d, enabled));
+        if *open {
+            let w = ui.available_width() * 0.3;
+            egui::Panel::right("transcript")
+                .resizable(true)
+                .default_size(w)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Transcript");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // ponytail: the recognizer is set up when recording starts; switching live means restarting it.
+                            egui::ComboBox::from_id_salt("transcript_lang")
+                                .selected_text(lang_name(lang))
+                                .show_ui(ui, |ui| lang_picker(ui, lang))
+                                .response
+                                .on_hover_text(
+                                    "Language you speak. Applies from the next recording.",
+                                );
+                        });
+                    });
+                    ui.separator();
+                    transcript_view(ui, d);
+                });
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(&d.args.name);
                 record_button(ui, d, dir, lang, error);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // ponytail: the recognizer is set up when recording starts; switching live means restarting it.
-                    egui::ComboBox::from_id_salt("transcript_lang")
-                        .selected_text(lang_name(lang))
-                        .show_ui(ui, |ui| lang_picker(ui, lang))
-                        .response
-                        .on_hover_text("Language you speak. Applies from the next recording.");
+                    let label = if *open {
+                        "Transcript ▸"
+                    } else {
+                        "◂ Transcript"
+                    };
+                    if ui.selectable_label(*open, label).clicked() {
+                        *open = !*open;
+                    }
                 });
             });
             if let Some(e) = error.as_deref() {
                 ui.colored_label(CINNABAR, e);
             }
             ui.separator();
-            transcript_view(ui, d);
+            notes_view(ui, d, enabled);
         });
     }
 
@@ -1198,18 +1220,19 @@ impl eframe::App for App {
 
 /// Open at login via SMAppService (macOS 13+). Only works from a .app bundle; no-op for `cargo run`.
 /// Returns whether it registered; false means try again next launch.
-/// The LLM's notes on a device's transcript: topics and tasks on top (refreshed often),
-/// the summary below.
+/// The LLM's notes on a device's transcript: key ideas and tasks (refreshed often), then the
+/// summary.
 fn notes_view(ui: &mut egui::Ui, d: &Device, enabled: bool) {
     if !enabled {
-        ui.heading("Notes");
-        ui.weak("Set up an LLM in Settings to get topics, tasks and a summary while you record.");
+        ui.weak(
+            "Set up an LLM in Settings to get key ideas, tasks and a summary while you record.",
+        );
         return;
     }
-    let half = ui.available_height() * 0.45;
-    let section = |ui: &mut egui::Ui, title: &str, note: &llm::Note, empty: &str| {
+    let heading = |ui: &mut egui::Ui, title: &str, note: &llm::Note| {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.heading(title);
+            ui.heading(egui::RichText::new(title).color(CORAL));
             if note.busy() {
                 ui.spinner();
             }
@@ -1217,35 +1240,61 @@ fn notes_view(ui: &mut egui::Ui, d: &Device, enabled: bool) {
         if let Some(e) = &note.error {
             ui.colored_label(CINNABAR, e.as_str());
         }
-        if note.text.is_empty() {
-            ui.weak(empty);
-        } else {
-            ui.label(note.text.as_str());
-        }
     };
+    let (points, summary) = (&d.notes.points, &d.notes.summary);
+    let parsed = llm::Points::parse(&points.text);
     egui::ScrollArea::vertical()
-        .id_salt("topics")
-        .max_height(half)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            section(
-                ui,
-                "Topics & tasks",
-                &d.notes.topics,
-                "They show up a few seconds into the recording.",
-            )
-        });
-    ui.separator();
-    egui::ScrollArea::vertical()
-        .id_salt("summary")
         .auto_shrink(false)
         .show(ui, |ui| {
-            section(
-                ui,
-                "Summary",
-                &d.notes.summary,
-                "Updated every minute and a half.",
-            )
+            heading(ui, "Key ideas", points);
+            match &parsed {
+                _ if points.text.is_empty() => {
+                    ui.weak("They show up a few seconds into the recording.");
+                }
+                None => {
+                    ui.label(points.text.as_str()); // not JSON: show it as it came
+                }
+                Some(p) if p.key_ideas.is_empty() => {
+                    ui.weak("None yet.");
+                }
+                Some(p) => {
+                    for idea in &p.key_ideas {
+                        ui.label(format!("•  {idea}"));
+                    }
+                }
+            }
+            heading(ui, "Tasks", points);
+            match &parsed {
+                Some(p) if !p.tasks.is_empty() => {
+                    egui::Grid::new("tasks")
+                        .num_columns(3)
+                        .spacing([16.0, 6.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for t in &p.tasks {
+                                ui.label(if t.who.trim().is_empty() {
+                                    "?"
+                                } else {
+                                    t.who.as_str()
+                                });
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&t.what).strong()).wrap(),
+                                );
+                                ui.weak(t.when.as_str());
+                                ui.end_row();
+                            }
+                        });
+                }
+                _ => {
+                    ui.weak("None yet.");
+                }
+            }
+            heading(ui, "Summary", summary);
+            if summary.text.is_empty() {
+                ui.weak("Updated every minute and a half.");
+            } else {
+                ui.label(summary.text.as_str());
+            }
         });
 }
 
