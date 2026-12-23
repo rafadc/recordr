@@ -56,7 +56,7 @@ define_class!(
                         item.setMenu(None);
                     }
                 });
-            } else if app.isActive() && app.windows().iter().any(|w| w.isVisible()) {
+            } else if app.isActive() && main_windows(&app).any(|w| w.isVisible()) {
                 hide();
             } else {
                 show();
@@ -84,7 +84,7 @@ pub fn show() {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.unhide(None);
-    for w in app.windows() {
+    for w in main_windows(&app) {
         w.makeKeyAndOrderFront(None);
     }
     activate();
@@ -209,10 +209,17 @@ pub fn hide() {
     let app = NSApplication::sharedApplication(mtm);
     app.hide(None);
     if app.activationPolicy() == NSApplicationActivationPolicy::Accessory {
-        for w in app.windows() {
+        for w in main_windows(&app) {
             w.orderOut(None);
         }
     }
+}
+
+/// The app's windows except the strip, which shows and hides on its own.
+fn main_windows(app: &NSApplication) -> impl Iterator<Item = Retained<objc2_app_kit::NSWindow>> {
+    app.windows()
+        .into_iter()
+        .filter(|w| w.title().to_string() != crate::strip::TITLE)
 }
 
 /// Bring the app to the front (needed in Accessory mode, where it isn't activated by the Dock).

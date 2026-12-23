@@ -112,6 +112,26 @@ impl Points {
     }
 }
 
+/// Which of `now` weren't in `prev`. Every reply rewrites the whole list, so compare loosely
+/// (case and surrounding spaces ignored).
+// ponytail: exact match; a reworded idea counts as new. Fuzzy matching if that gets noisy.
+pub fn fresh<'a>(prev: impl IntoIterator<Item = &'a str>, now: &[&str]) -> Vec<bool> {
+    let key = |s: &str| s.trim().to_lowercase();
+    let prev: Vec<String> = prev.into_iter().map(key).collect();
+    now.iter().map(|s| !prev.contains(&key(s))).collect()
+}
+
+/// Is a task's `who` the user? Matches the first word of their name, whole words only, any case.
+pub fn is_mine(who: &str, user: &str) -> bool {
+    let Some(first) = user.split_whitespace().next() else {
+        return false;
+    };
+    let first = first.to_lowercase();
+    who.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == first)
+}
+
 /// One request in flight on a background thread.
 struct Job(Arc<Mutex<Option<Result<String, String>>>>);
 
@@ -201,16 +221,13 @@ fn quote(s: &str) -> String {
 #[derive(Default)]
 pub struct Note {
     pub text: String,
+    pub prev: String, // the reply before `text`: what's new is in `text` but not here
     pub error: Option<String>,
     job: Option<Job>,
     sent: Option<(Instant, usize)>, // when, and the transcript length then
 }
 
 impl Note {
-    pub fn busy(&self) -> bool {
-        self.job.is_some()
-    }
-
     /// True while there's something left to do (keep ticking).
     fn tick(
         &mut self,
@@ -223,7 +240,10 @@ impl Note {
         if let Some(r) = self.job.as_ref().and_then(Job::take) {
             self.job = None;
             match r {
-                Ok(t) => (self.text, self.error) = (t, None),
+                Ok(t) => {
+                    self.prev = std::mem::replace(&mut self.text, t);
+                    self.error = None;
+                }
                 Err(e) => self.error = Some(e),
             }
         }
@@ -323,4 +343,21 @@ fn parses_points() {
         ("Ana", "")
     );
     assert!(Points::parse("no json").is_none());
+}
+
+#[test]
+fn spots_new_items_and_my_tasks() {
+    let prev = ["Budget is 10k", "Launch in May"];
+    assert_eq!(
+        fresh(
+            prev,
+            &["launch in may ", "Hire two people", "Budget is 10k"]
+        ),
+        [false, true, false]
+    );
+    assert_eq!(fresh([], &["a"]), [true]);
+    assert!(is_mine("Robin", "Robin Example"));
+    assert!(is_mine("robin y Marta", "Robin"));
+    assert!(!is_mine("Robinson", "Robin"));
+    assert!(!is_mine("?", ""));
 }
