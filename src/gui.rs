@@ -640,6 +640,15 @@ impl App {
         }
     }
 
+    /// Stop the recordings writing these files (whichever device they're on now).
+    fn stop_files(&mut self, files: &[std::path::PathBuf]) {
+        for d in &mut self.devices {
+            if d.rec.as_ref().is_some_and(|r| files.contains(&r.path)) {
+                d.stop_recording();
+            }
+        }
+    }
+
     /// The device the strip is about: the one recording, else the selected one.
     fn strip_device(&self) -> usize {
         self.devices
@@ -887,17 +896,18 @@ impl App {
                 }
             }
             A::Stop => {
-                self.strip.stopping = i;
-                self.strip.stop.start(Instant::now());
+                if let Some(r) = &self.devices[i].rec {
+                    self.strip.stop.start(Instant::now(), &r.path);
+                }
             }
             A::StopNow => {
                 if self.strip.stop.running() {
-                    self.devices[self.strip.stopping].stop_recording();
+                    let files = self.strip.stop.cancel();
+                    self.stop_files(&files);
                 } else {
                     // The silence prompt: every recording has been silent, so stop them all.
                     self.devices.iter_mut().for_each(Device::stop_recording);
                 }
-                self.strip.stop.cancel();
                 self.silence_prompt = false;
             }
             A::Keep => {
@@ -995,8 +1005,9 @@ impl eframe::App for App {
                 };
                 if d.rec.is_some() {
                     // Stopping waits STOP_GRACE, like the strip's Stop.
-                    self.strip.stopping = i;
-                    self.strip.stop.start(Instant::now());
+                    if let Some(r) = &d.rec {
+                        self.strip.stop.start(Instant::now(), &r.path);
+                    }
                     self.strip.hidden = false;
                 } else {
                     match d.toggle_record(&self.record_dir, &self.transcript_lang) {
@@ -1016,11 +1027,8 @@ impl eframe::App for App {
             }
         }
         let now = Instant::now();
-        if self.strip.stop.due(now)
-            && let Some(d) = self.devices.get_mut(self.strip.stopping)
-        {
-            d.stop_recording();
-        }
+        let due = self.strip.stop.due(now);
+        self.stop_files(&due);
         self.collect_recordings(ctx);
         self.check_silence(ctx);
         self.update_notes(ctx);

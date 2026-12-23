@@ -90,7 +90,7 @@ Regenerate the icon after editing `assets/icon.svg`: `assets/make-icon.sh` (writ
   - eframe still runs the root `ui` while the main window is hidden as long as a child viewport is visible, so the strip keeps drawing. When the strip is ordered out and the main window is hidden, nothing draws; `App::tick_strip` (from `logic`) orders it back in natively, and drawing resumes.
   - An inactive app gets no mouse-moved events, so hover and clicks outside are polled (`NSEvent::mouseLocation`, `pressedMouseButtons`) in `Strip::tick`. Placement: hung from the top of the screen the mouse is on (`spot_under_mouse`, notch from `safeAreaInsets`/`auxiliaryTop*Area`); the size is what the last frame drew.
   - `View` is plain data built by `App::strip_view`; `strip::show` draws it and returns `Action`s. `StopTimer` is the 5 s Stop. `llm::fresh` marks ideas/tasks not in the previous reply (`Note::prev`); `llm::is_mine` matches tasks to the `user_name` setting.
-  - Fonts: Helvetica/Times from `/System/Library/Fonts` as named families, strip only (`install_fonts`).
+  - Fonts: one sans family, strip only (`install_fonts`): SF (`SFNS.ttf`, variable) at wght 400/700 via `FontTweak::coords`, else Helvetica.
 - **`build.rs`** embeds `Info.plist` into the binary (needed for TCC prompts even outside the bundle). `bundle.sh` also copies it into the `.app`.
 
 ## Gotchas

@@ -356,8 +356,8 @@ fn spots_new_items_and_my_tasks() {
         [false, true, false]
     );
     assert_eq!(fresh([], &["a"]), [true]);
-    assert!(is_mine("Rafa", "Rafa de Castro"));
-    assert!(is_mine("rafa y Marta", "Rafa"));
-    assert!(!is_mine("Rafael", "Rafa"));
+    assert!(is_mine("Robin", "Robin Example"));
+    assert!(is_mine("robin y Marta", "Robin"));
+    assert!(!is_mine("Robinson", "Robin"));
     assert!(!is_mine("?", ""));
 }

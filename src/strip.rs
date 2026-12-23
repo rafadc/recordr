@@ -6,7 +6,10 @@
 //! - survives `NSApp.hide` (the main window hides, the strip stays);
 //! - hover is polled from the global mouse position: an inactive app gets no mouse-moved events.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use objc2::{
     MainThreadMarker,
@@ -144,8 +147,7 @@ pub struct Strip {
     pub hidden: bool,   // reduced to the dot (only while recording)
     pub choosing: bool, // the open "Record which device?" view
     pub spot: Option<Spot>,
-    pub stop: StopTimer,
-    pub stopping: usize,  // the device `stop` will stop
+    pub stop: Stops,
     pub size: (f64, f64), // what the last frame drew
     pub hover: bool,
     pressed: bool, // a mouse button was down at the last tick: only new clicks count
@@ -192,51 +194,61 @@ fn set_shown(w: &NSWindow, on: bool) {
     }
 }
 
-/// Stop, with time to change your mind: recording goes on until `STOP_GRACE` has passed.
-#[derive(Default, Clone, Copy)]
-pub struct StopTimer(Option<Instant>);
+/// Stop, with time to change your mind: each recording asked to stop goes on until
+/// `STOP_GRACE` has passed. Keyed by the recording's file, not a device index, so two
+/// countdowns don't mix and a device list that changes meanwhile can't stop the wrong one.
+#[derive(Default)]
+pub struct Stops(Vec<(Instant, PathBuf)>);
 
-impl StopTimer {
-    pub fn start(&mut self, now: Instant) {
-        self.0.get_or_insert(now);
+impl Stops {
+    /// Count down to stopping the recording at `file` (pressing Stop again doesn't restart it).
+    pub fn start(&mut self, now: Instant, file: &Path) {
+        if !self.0.iter().any(|(_, f)| f == file) {
+            self.0.push((now, file.to_path_buf()));
+        }
     }
-    pub fn cancel(&mut self) {
-        self.0 = None;
+    /// Keep recording: forget every countdown.
+    pub fn cancel(&mut self) -> Vec<PathBuf> {
+        self.0.drain(..).map(|(_, f)| f).collect()
     }
     pub fn running(&self) -> bool {
-        self.0.is_some()
+        !self.0.is_empty()
     }
-    /// Time left, while counting down.
+    /// Time left on the countdown that ends first.
     pub fn left(&self, now: Instant) -> Option<Duration> {
-        self.0.map(|t| STOP_GRACE.saturating_sub(now - t))
+        self.0
+            .iter()
+            .map(|(t, _)| STOP_GRACE.saturating_sub(now - *t))
+            .min()
     }
-    /// True once, when the grace period is over: stop now.
-    pub fn due(&mut self, now: Instant) -> bool {
-        let due = self.left(now).is_some_and(|l| l.is_zero());
-        if due {
-            self.0 = None;
-        }
-        due
+    /// The recordings whose time is up: stop them now. Each is returned once.
+    pub fn due(&mut self, now: Instant) -> Vec<PathBuf> {
+        let (due, wait) = self.0.drain(..).partition(|(t, _)| now - *t >= STOP_GRACE);
+        self.0 = wait;
+        due.into_iter().map(|(_, f)| f).collect()
     }
 }
 
 #[test]
 fn stop_waits_five_seconds() {
     let t0 = Instant::now();
-    let mut s = StopTimer::default();
-    assert!(!s.due(t0));
-    s.start(t0);
-    s.start(t0 + Duration::from_secs(2)); // pressing Stop again doesn't restart it
-    assert_eq!(
-        s.left(t0 + Duration::from_secs(2)),
-        Some(Duration::from_secs(3))
-    );
-    assert!(!s.due(t0 + Duration::from_millis(4999)));
-    assert!(s.due(t0 + STOP_GRACE));
-    assert!(!s.running() && !s.due(t0 + Duration::from_secs(9))); // only once
-    s.start(t0);
-    s.cancel(); // Keep recording
-    assert!(!s.due(t0 + Duration::from_secs(9)));
+    let s = |x| Duration::from_secs(x);
+    let (a, b) = (Path::new("a.mp3"), Path::new("b.mp3"));
+    let mut stops = Stops::default();
+    assert!(stops.due(t0).is_empty());
+    stops.start(t0, a);
+    stops.start(t0 + s(2), a); // pressing Stop again doesn't restart it
+    assert_eq!(stops.left(t0 + s(2)), Some(s(3)));
+    stops.start(t0 + s(3), b); // a second recording counts down on its own
+    assert!(stops.due(t0 + Duration::from_millis(4999)).is_empty());
+    assert_eq!(stops.due(t0 + STOP_GRACE), [a]);
+    assert_eq!(stops.left(t0 + STOP_GRACE), Some(s(3)));
+    assert!(stops.due(t0 + s(7)).is_empty());
+    assert_eq!(stops.due(t0 + s(8)), [b]);
+    assert!(!stops.running());
+    stops.start(t0, a);
+    assert_eq!(stops.cancel(), [a]); // Keep recording
+    assert!(stops.due(t0 + s(9)).is_empty());
 }
 
 // ---- What the strip shows, and the clicks it reports back -------------------------------
@@ -343,33 +355,34 @@ const PAD: f32 = 26.0;
 const NARROW: f32 = 800.0;
 const WIDE: f32 = 1060.0;
 const GAP: f32 = 34.0; // between the two columns of the open strip
-// ponytail: the open strip shows the newest 8 ideas and last 8 tasks, no scrolling; a scroll
+// ponytail: the open strip shows the newest 8 ideas and 8 tasks (yours first), no scrolling; a scroll
 // area if meetings produce more than that matters.
 const MAX_ROWS: usize = 8;
 
-/// Helvetica and Times from the system, for the strip only (the main window keeps egui's font).
+/// One sans family for the strip only (the main window keeps egui's font): the system font,
+/// SF, whose variable weight axis gives a real regular and bold; Helvetica if SF is missing.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut defs = egui::FontDefinitions::default();
     let fallback = defs.families[&FontFamily::Proportional].clone();
-    for (name, path, index) in [
-        ("strip-sans", "/System/Library/Fonts/Helvetica.ttc", 0),
-        ("strip-bold", "/System/Library/Fonts/Helvetica.ttc", 1),
-        (
-            "strip-serif",
-            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
-            0,
-        ),
-        (
-            "strip-serif-bold",
-            "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
-            0,
-        ),
-    ] {
+    let sf = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok();
+    let helvetica = || std::fs::read("/System/Library/Fonts/Helvetica.ttc").ok();
+    for (name, weight, helvetica_index) in [("strip-sans", 400.0, 0), ("strip-bold", 700.0, 1)] {
+        let data = match (&sf, helvetica()) {
+            (Some(bytes), _) => {
+                let mut d = egui::FontData::from_owned(bytes.clone());
+                d.tweak.coords = egui::epaint::text::VariationCoords::new([("wght", weight)]);
+                Some(d)
+            }
+            (None, Some(bytes)) => {
+                let mut d = egui::FontData::from_owned(bytes);
+                d.index = helvetica_index;
+                Some(d)
+            }
+            (None, None) => None,
+        };
         let mut family = fallback.clone();
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut data = egui::FontData::from_owned(bytes);
-            data.index = index;
-            defs.font_data.insert(name.into(), data.into());
+        if let Some(d) = data {
+            defs.font_data.insert(name.into(), d.into());
             family.insert(0, name.into());
         }
         defs.families.insert(FontFamily::Name(name.into()), family);
@@ -385,12 +398,6 @@ fn sans(size: f32) -> FontId {
 }
 fn bold(size: f32) -> FontId {
     font("strip-bold", size)
-}
-fn serif(size: f32) -> FontId {
-    font("strip-serif", size)
-}
-fn serif_bold(size: f32) -> FontId {
-    font("strip-serif-bold", size)
 }
 
 fn rich(s: impl Into<String>, f: FontId, c: Color32) -> RichText {
@@ -893,7 +900,7 @@ fn collapsed(ui: &mut egui::Ui, v: &View) {
     if !v.notes_on {
         let (prev, now) = prev_sentence(&v.done);
         line(ui, rich(prev, sans(15.0), W));
-        let job = transcript_job(now, &v.partial, serif_bold(24.0), 120);
+        let job = transcript_job(now, &v.partial, bold(24.0), 120);
         ui.add(egui::Label::new(job).wrap());
         return;
     }
@@ -982,7 +989,7 @@ fn open(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
                     ui.vertical(|ui| {
                         ui.set_width(left);
                         transcript_heading(ui, v);
-                        let job = transcript_job(&v.done, &v.partial, serif(17.0), 900);
+                        let job = transcript_job(&v.done, &v.partial, sans(17.0), 900);
                         ui.add(egui::Label::new(job).wrap());
                     });
                     ui.add_space(70.0);
@@ -993,7 +1000,7 @@ fn open(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
                             rich(
                                 "Turn them on in Settings to get key ideas, tasks and a summary. \
                                  The transcript is then sent to the LLM you choose.",
-                                serif(14.0),
+                                sans(14.0),
                                 W,
                             ),
                         );
@@ -1012,11 +1019,7 @@ fn open(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
                         wrap(ui, rich(e, sans(14.0), RED));
                     }
                     for (k, i) in v.ideas.iter().take(MAX_ROWS).enumerate() {
-                        let f = if k == 0 {
-                            serif_bold(21.0)
-                        } else {
-                            serif(15.0)
-                        };
+                        let f = if k == 0 { bold(21.0) } else { sans(15.0) };
                         let mut job = LayoutJob::default();
                         if i.new {
                             let mut dot = egui::TextFormat::simple(sans(13.0), RED);
@@ -1028,7 +1031,7 @@ fn open(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
                         ui.add_space(2.0);
                     }
                     if v.ideas.is_empty() {
-                        ui.label(rich("They show up a few seconds in.", serif(15.0), GREY));
+                        ui.label(rich("They show up a few seconds in.", sans(15.0), GREY));
                     }
                     ui.add_space(16.0);
                     heading(ui, "Summary");
@@ -1037,14 +1040,13 @@ fn open(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
                     } else {
                         (v.summary.as_str(), W)
                     };
-                    wrap(ui, rich(t, serif(14.0), c));
+                    wrap(ui, rich(t, sans(14.0), c));
                 });
                 ui.add_space(GAP - ui.spacing().item_spacing.x);
                 ui.vertical(|ui| {
                     ui.set_width(col);
                     heading(ui, "Tasks");
-                    let skip = v.tasks.len().saturating_sub(MAX_ROWS);
-                    for t in v.tasks.iter().skip(skip) {
+                    for t in task_rows(&v.tasks, MAX_ROWS) {
                         let (r, _) = ui.allocate_exact_size(vec2(col, 32.0), Sense::hover());
                         let fg = if t.mine { B } else { W };
                         let p = ui.painter();
@@ -1089,16 +1091,55 @@ fn open(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
                         );
                     }
                     if v.tasks.is_empty() {
-                        ui.label(rich("None yet.", serif(15.0), GREY));
+                        ui.label(rich("None yet.", sans(15.0), GREY));
                     }
                     ui.add_space(16.0);
                     transcript_heading(ui, v);
-                    let job = transcript_job(&v.done, &v.partial, serif(15.0), 420);
+                    let job = transcript_job(&v.done, &v.partial, sans(15.0), 420);
                     ui.add(egui::Label::new(job).wrap());
                 });
             });
         }
     }
+}
+
+/// The open strip's task rows: the user's own first, then the newest of everyone else's, up to
+/// `max`. Theirs are never cut to make room for someone else's.
+fn task_rows(tasks: &[TaskRow], max: usize) -> Vec<&TaskRow> {
+    let mine = tasks.iter().filter(|t| t.mine);
+    let others: Vec<&TaskRow> = tasks.iter().filter(|t| !t.mine).collect();
+    let room = max.saturating_sub(mine.clone().count());
+    mine.chain(others[others.len().saturating_sub(room)..].iter().copied())
+        .take(max)
+        .collect()
+}
+
+#[test]
+fn my_tasks_come_first_and_stay() {
+    let t = |what: &str, mine| TaskRow {
+        who: String::new(),
+        what: what.into(),
+        when: String::new(),
+        mine,
+        new: false,
+    };
+    let tasks = [
+        t("a", false),
+        t("mine1", true),
+        t("b", false),
+        t("c", false),
+        t("mine2", true),
+    ];
+    let rows: Vec<&str> = task_rows(&tasks, 3)
+        .iter()
+        .map(|t| t.what.as_str())
+        .collect();
+    assert_eq!(rows, ["mine1", "mine2", "c"]);
+    let rows: Vec<&str> = task_rows(&tasks, 8)
+        .iter()
+        .map(|t| t.what.as_str())
+        .collect();
+    assert_eq!(rows, ["mine1", "mine2", "a", "b", "c"]);
 }
 
 fn transcript_heading(ui: &mut egui::Ui, v: &View) {
