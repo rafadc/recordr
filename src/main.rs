@@ -10,6 +10,7 @@ mod llm;
 mod meter;
 mod record;
 mod speakr;
+mod strip;
 mod transcribe;
 mod tray;
 

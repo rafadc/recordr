@@ -96,6 +96,9 @@ pub fn save_token(token: &str) {
 
 /// A password from the login Keychain ("" if none).
 pub fn load_secret(service: &str) -> String {
+    if crate::gui::dev_state().is_some() {
+        return String::new(); // dev run: leave the real app's secrets alone
+    }
     Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service, "-w"])
         .output()
@@ -109,6 +112,9 @@ pub fn load_secret(service: &str) -> String {
 // the Security framework API avoids that if it ever matters.
 /// Store (or with "" delete) a password in the login Keychain.
 pub fn save_secret(service: &str, token: &str) {
+    if crate::gui::dev_state().is_some() {
+        return;
+    }
     let mut cmd = Command::new("/usr/bin/security");
     if token.is_empty() {
         cmd.args(["delete-generic-password", "-s", service]);

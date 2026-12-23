@@ -8,11 +8,11 @@ ctrlc = "3.5.2"
 libc = "0.2"
 eframe = { version = "0.37.0", features = ["persistence"] }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSRunningApplication", "NSWorkspace", "libc", "objc2-core-foundation", "std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSRunningApplication", "NSScreen", "NSWorkspace", "libc", "objc2-core-foundation", "std"] }
 objc2-core-audio = "0.3.2"
 objc2-core-audio-types = "0.3.2"
 objc2-core-foundation = "0.3.2"
-objc2-foundation = { version = "0.3.2", features = ["NSData", "NSGeometry", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3.2", features = ["NSData", "NSGeometry", "NSPathUtilities", "NSString", "NSURL"] }
 objc2-service-management = { version = "0.3.2", features = ["SMAppService"] }
 serde = { version = "1.0.229", features = ["derive"] }
 global-hotkey = "0.9.0"
@@ -21,3 +21,4 @@ objc2-speech = "0.3.2"
 objc2-avf-audio = "0.3.2"
 block2 = "0.6"
 serde_json = "1.0.154"
+png = "0.18"

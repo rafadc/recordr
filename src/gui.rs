@@ -9,6 +9,7 @@ use crate::{
     processes,
     record::{self, Recorder},
     speakr::{self, Upload},
+    strip::{self, Strip},
     transcribe::Transcript,
     tray::{self, Tray},
 };
@@ -20,9 +21,9 @@ use std::time::{Duration, Instant};
 struct Device {
     args: RunArgs,
     rec: Option<Recorder>, // before `live`: fields drop in order, so recording stops first
-    done: Vec<std::path::PathBuf>, // finished recordings, collected by `App::logic`
-    transcript: Transcript, // of the current or last recording
-    notes: Notes,          // LLM topics/tasks + summary of that transcript
+    done: Vec<(std::path::PathBuf, String)>, // finished recordings + "Name, 12:34 recorded", for `App::logic`
+    transcript: Transcript,                  // of the current or last recording
+    notes: Notes,                            // LLM topics/tasks + summary of that transcript
     live: Option<Loopback>,
 }
 
@@ -36,8 +37,9 @@ impl Device {
     fn stop_recording(&mut self) {
         if let Some(r) = self.rec.take() {
             let path = r.path.clone();
+            let label = format!("{}, {} recorded", self.args.name, clock(r.elapsed()));
             drop(r); // finalizes the file
-            self.done.push(path);
+            self.done.push((path, label));
         }
     }
 
@@ -68,7 +70,11 @@ struct Hotkeys {
     manager: global_hotkey::GlobalHotKeyManager,
     registered: Vec<(String, Option<HotKey>)>, // per device: its shortcut, and the hotkey if it registered
     pressed: std::sync::mpsc::Receiver<u32>,
+    hide: Option<HotKey>, // HIDE_SHORTCUT: hide/show the strip
 }
+
+/// Hides the strip to a dot, and brings it back. ponytail: fixed; a setting if it clashes.
+const HIDE_SHORTCUT: &str = "Ctrl+Alt+KeyH";
 
 impl Hotkeys {
     fn new(ctx: &egui::Context) -> Option<Self> {
@@ -85,10 +91,17 @@ impl Hotkeys {
                 }
             },
         ));
+        let hide = HIDE_SHORTCUT.parse::<HotKey>().ok().filter(|h| {
+            manager
+                .register(*h)
+                .map_err(|e| eprintln!("shortcut {HIDE_SHORTCUT}: {e}"))
+                .is_ok()
+        });
         Some(Hotkeys {
             manager,
             registered: vec![],
             pressed,
+            hide,
         })
     }
 
@@ -126,16 +139,21 @@ impl Hotkeys {
         Some(error)
     }
 
-    /// Indices of devices whose shortcut was pressed since the last call.
-    fn take_pressed(&self) -> Vec<usize> {
-        self.pressed
+    /// Indices of devices whose shortcut was pressed since the last call, and whether the
+    /// hide shortcut was.
+    fn take_pressed(&self) -> (Vec<usize>, bool) {
+        let mut hide = false;
+        let devices = self
+            .pressed
             .try_iter()
             .filter_map(|id| {
+                hide |= self.hide.is_some_and(|h| h.id() == id);
                 self.registered
                     .iter()
                     .position(|(_, h)| h.is_some_and(|h| h.id() == id))
             })
-            .collect()
+            .collect();
+        (devices, hide)
     }
 }
 
@@ -148,16 +166,16 @@ struct App {
     error: Option<String>,
     login_registered: bool,
     settings_open: bool,
-    live_room: bool, // the Live room page (transcript + notes) instead of a device's setup
-    transcript_open: bool, // the Live room's raw transcript panel; collapsed on launch
+    strip: Strip, // the strip under the camera: live notes while recording, Record when not
+    user_name: String, // setting: whose tasks to highlight; defaults to the account's first name
     perms: [Perm; 3], // re-checked on every refresh
     show_continuity: bool, // setting: list iPhone (Continuity) mics as inputs
-    dark: bool,      // setting: Dark vs Bright theme
+    dark: bool,   // setting: Dark vs Bright theme
     record_dir: String, // setting: where Record saves WAVs; `~` allowed
     transcript_lang: String, // setting: live transcript locale id; "" = system language
     show_in: ShowIn, // setting: Dock icon, menu bar icon, or both
     tray: Option<Tray>, // the menu bar icon, when shown
-    quitting: bool,  // Quit from the menu bar: let the close through
+    quitting: bool, // Quit from the menu bar: let the close through
     hotkeys: Option<Hotkeys>,
     capturing: Option<usize>, // device whose record shortcut is being typed
     shortcut_error: Option<String>, // from the last shortcut registration
@@ -167,12 +185,12 @@ struct App {
     llm_key: String, // Keychain, like speakr_token
     llm_key_dirty: bool,
     token_dirty: bool,
-    to_upload: Vec<std::path::PathBuf>, // finished recordings waiting for the Upload? dialog
+    to_upload: Vec<(std::path::PathBuf, String)>, // finished recordings waiting for Upload?
     upload: Option<Upload>,
     upload_result: Option<String>, // shown until dismissed
     silence_alert: bool,           // setting: ask to stop after SILENCE_LIMIT of silence
     silence_asked: bool,           // asked once for this silent stretch; reset when sound returns
-    silence_prompt: bool,          // the "Stop recording?" dialog is open
+    silence_prompt: bool,          // the strip asks "Stop recording?"
     // Live level meters keyed by AppEntry::meter; None = failed, retried on the next refresh.
     meters: HashMap<String, Option<Meter>>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
@@ -191,7 +209,7 @@ struct AppEntry {
 }
 
 /// `m:ss`, or `h:mm:ss` from an hour on.
-fn clock(d: Duration) -> String {
+pub fn clock(d: Duration) -> String {
     let s = d.as_secs();
     match s / 3600 {
         0 => format!("{}:{:02}", s / 60, s % 60),
@@ -217,6 +235,7 @@ const TRANSCRIPT_LANG: &str = "transcript_lang";
 const LLM: &str = "llm";
 const SHOW_IN: &str = "show_in";
 const SPEAKR: &str = "speakr";
+const USER_NAME: &str = "user_name";
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -273,8 +292,14 @@ fn install_theme(ctx: &egui::Context) {
 }
 
 pub fn run() -> Result<(), String> {
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 560.0]);
+    if shot_mode() {
+        viewport = viewport.with_decorations(false).with_transparent(true);
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 560.0]),
+        viewport,
+        // Dev runs: keep state in a file of your own and leave the Keychain alone.
+        persistence_path: dev_state(),
         ..Default::default()
     };
     let creator: eframe::AppCreator = Box::new(|cc| {
@@ -305,7 +330,7 @@ pub fn run() -> Result<(), String> {
             .storage
             .and_then(|s| eframe::get_value::<bool>(s, LOGIN))
             .filter(|&done| done)
-            .unwrap_or_else(register_login_item);
+            .unwrap_or_else(|| dev_state().is_none() && register_login_item());
         app.show_continuity = cc
             .storage
             .and_then(|s| eframe::get_value(s, SHOW_CONTINUITY))
@@ -330,7 +355,18 @@ pub fn run() -> Result<(), String> {
             .storage
             .and_then(|s| eframe::get_value(s, SHOW_IN))
             .unwrap_or_default();
-        app.live_room = true; // devices are for setting up; the Live room is the everyday view
+        app.user_name = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, USER_NAME))
+            .unwrap_or_else(|| {
+                let full = objc2_foundation::NSFullUserName().to_string();
+                full.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            });
+        app.strip.show(); // it shows when recordr opens, and goes on a click outside
+        strip::install_fonts(&cc.egui_ctx);
         app.apply_show_in(&cc.egui_ctx);
         app.hotkeys = Hotkeys::new(&cc.egui_ctx);
         app.speakr = cc
@@ -338,11 +374,11 @@ pub fn run() -> Result<(), String> {
             .and_then(|s| eframe::get_value(s, SPEAKR))
             .unwrap_or_default();
         app.speakr_token = speakr::load_token();
+        app.llm_key = speakr::load_secret(llm::KEYCHAIN_SERVICE);
         app.llm = cc
             .storage
             .and_then(|s| eframe::get_value(s, LLM))
             .unwrap_or_default();
-        app.llm_key = speakr::load_secret(llm::KEYCHAIN_SERVICE);
         install_theme(&cc.egui_ctx);
         cc.egui_ctx.set_theme(theme(app.dark));
         if app.devices.is_empty() {
@@ -454,7 +490,7 @@ impl App {
             let v = i.viewport();
             v.minimized.unwrap_or(false) || v.occluded.unwrap_or(false)
         });
-        if hidden {
+        if hidden && !(self.strip.shown && self.strip.choosing) {
             self.meters.clear();
             return;
         }
@@ -517,7 +553,7 @@ impl App {
             }
         }
         if new && self.speakr.enabled {
-            tray::show(); // the Upload? dialog needs the window
+            self.strip.show(); // it asks Upload?
         }
         let Some(up) = &mut self.upload else { return };
         let Some(result) = up.poll() else {
@@ -553,7 +589,9 @@ impl App {
             let _ = std::process::Command::new("osascript")
                 .args(["-e", "display notification \"There has been no sound for the last 10 minutes. Open recordr to stop the recording.\" with title \"recordr: still recording\""])
                 .spawn();
-            tray::show();
+            if !self.strip.hidden {
+                self.strip.show(); // hidden, it stays hidden: the notification is enough
+            }
         }
         if self.silence_alert && !recs.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(10)); // keep checking while hidden
@@ -576,83 +614,326 @@ impl App {
         }
     }
 
-    fn silence_dialog(&mut self, ctx: &egui::Context) {
-        if !self.silence_prompt {
-            return;
+    /// Keep the strip's window in step, from `logic` (it runs while the main window is hidden).
+    fn tick_strip(&mut self, ctx: &egui::Context) {
+        let recording = self.devices.iter().any(|d| d.rec.is_some());
+        if !recording {
+            self.strip.hidden = false;
+            self.strip.stop.cancel();
         }
-        let (mut stop, mut keep) = (false, false);
-        egui::Modal::new(egui::Id::unique("silence")).show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            ui.heading("Silence");
-            ui.add_space(4.0);
-            ui.label(
-                "There has been no sound for the last 10 minutes, on any device that is recording. \
-                 Do you want to stop the recording?",
-            );
-            ui.weak("If Speakr is on, you'll be asked whether to upload it next.");
-            ui.horizontal(|ui| {
-                stop = ui.button("Stop recording").clicked();
-                keep = ui.button("Keep recording").clicked();
-            });
-        });
-        if stop {
-            self.devices.iter_mut().for_each(Device::stop_recording);
+        if recording && !self.strip.shown {
+            self.strip.show(); // recording always shows it, as the strip or the dot
         }
-        if stop || keep {
-            self.silence_prompt = false;
+        let asking = self.upload.is_some()
+            || self.upload_result.is_some()
+            || (self.speakr.enabled && !self.to_upload.is_empty());
+        self.strip.tick(!recording && !asking);
+        if self.strip.shown {
+            // Poll hover and clicks outside (an inactive app gets no mouse-moved events), and tick
+            // the clock and the Stop countdown.
+            let every = if self.strip.stop.running() || !recording {
+                50
+            } else {
+                100
+            };
+            ctx.request_repaint_after(Duration::from_millis(every));
         }
     }
 
-    /// Upload? → Uploading… (Cancel) → result. One recording at a time.
-    fn speakr_dialog(&mut self, ctx: &egui::Context) {
-        let modal = |ctx: &egui::Context, add: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::Modal::new(egui::Id::unique("speakr")).show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.heading("Speakr");
-                ui.add_space(4.0);
-                add(ui);
-            });
+    /// The device the strip is about: the one recording, else the selected one.
+    fn strip_device(&self) -> usize {
+        self.devices
+            .iter()
+            .position(|d| d.rec.is_some())
+            .unwrap_or(self.selected)
+    }
+
+    /// Selected apps that aren't running (Loopback::create skips them).
+    fn not_running(&self, args: &RunArgs) -> Vec<String> {
+        if args.system {
+            return vec![];
+        }
+        args.apps
+            .iter()
+            .filter(|b| !self.apps.iter().any(|a| a.bundle == **b))
+            .map(|b| match self.installed.get(b) {
+                Some(Some((name, _))) => name.clone(),
+                _ => b.rsplit('.').next().unwrap_or(b).to_string(),
+            })
+            .collect()
+    }
+
+    /// "Zoom, Shure MV7": a device's apps and inputs by name.
+    fn sources(&self, args: &RunArgs) -> String {
+        let apps = args.apps.iter().map(|b| {
+            let running = self
+                .apps
+                .iter()
+                .find(|a| a.bundle == *b)
+                .map(|a| a.name.clone());
+            let installed = || match self.installed.get(b) {
+                Some(Some((name, _))) => name.clone(),
+                _ => b.rsplit('.').next().unwrap_or(b).to_string(),
+            };
+            running.unwrap_or_else(installed)
+        });
+        let inputs = args.devices.iter().map(|u| {
+            self.inputs
+                .iter()
+                .find(|i| i.bundle == *u)
+                .map_or_else(|| u.clone(), |i| i.name.clone())
+        });
+        let all: Vec<String> = if args.system {
+            std::iter::once("All system audio".to_string())
+                .chain(inputs)
+                .collect()
+        } else {
+            apps.chain(inputs).collect()
         };
-        if let Some(up) = &self.upload {
-            let name = file_name(&up.path);
-            let mut cancel = false;
-            modal(ctx, &mut |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("Uploading {name}…"));
-                });
-                cancel = ui.button("Cancel").clicked();
-            });
-            if cancel && let Some(up) = self.upload.take() {
-                up.cancel();
-                self.upload_result = Some(format!(
-                    "Upload of {name} cancelled. The local file was kept."
-                ));
+        if all.is_empty() {
+            "No sources yet".into()
+        } else {
+            all.join(", ")
+        }
+    }
+
+    /// Everything the strip shows, from the app's state.
+    fn strip_view(&self) -> strip::View {
+        use strip::{Panel, Upload as Up};
+        let i = self.strip_device();
+        let d = &self.devices[i];
+        let recording = d.rec.as_ref();
+        let elapsed = recording.map_or(Duration::ZERO, |r| r.elapsed());
+        let st = &self.strip;
+        let panel = if st.hidden && recording.is_some() {
+            Panel::Dot { hover: st.hover }
+        } else if let Some(left) = st.stop.left(Instant::now()) {
+            Panel::Stopping { left }
+        } else if self.silence_prompt
+            && let Some(r) = recording
+        {
+            Panel::Silence {
+                since: r.elapsed().saturating_sub(r.silent_for()),
+            }
+        } else if recording.is_some() {
+            Panel::Recording { open: st.hover }
+        } else if let Some(up) = &self.upload {
+            Panel::Upload {
+                label: "Speakr".into(),
+                step: Up::Busy {
+                    file: file_name(&up.path),
+                },
             }
         } else if let Some(msg) = &self.upload_result {
-            let mut ok = false;
-            modal(ctx, &mut |ui| {
-                ui.label(msg.as_str());
-                ok = ui.button("OK").clicked();
-            });
-            if ok {
-                self.upload_result = None;
+            Panel::Upload {
+                label: "Speakr".into(),
+                step: Up::Done { msg: msg.clone() },
             }
-        } else if let Some(path) = self.to_upload.first().cloned() {
-            let (mut upload, mut skip) = (false, false);
-            let delete = &mut self.speakr.delete_after;
-            modal(ctx, &mut |ui| {
-                ui.label(format!("Upload {} to Speakr?", file_name(&path)));
-                ui.checkbox(delete, "Delete the local file after a successful upload");
-                ui.horizontal(|ui| {
-                    upload = ui.button("Upload").clicked();
-                    skip = ui.button("Don't upload").clicked();
-                });
-            });
-            if upload || skip {
-                self.to_upload.remove(0);
+        } else if let Some((path, label)) = self.to_upload.first() {
+            Panel::Upload {
+                label: label.clone(),
+                step: Up::Ask {
+                    file: file_name(path),
+                    delete_after: self.speakr.delete_after,
+                },
             }
-            if upload {
+        } else if st.choosing {
+            Panel::Choose
+        } else {
+            Panel::Idle
+        };
+        let (text, partial) = {
+            let t = d.transcript.lock().unwrap();
+            let all = t.show();
+            let done = t.done().trim().to_string();
+            let partial = all.get(done.len()..).unwrap_or("").trim().to_string();
+            (if done.is_empty() { all } else { done }, partial)
+        };
+        let points = llm::Points::parse(&d.notes.points.text).unwrap_or_default();
+        let prev = llm::Points::parse(&d.notes.points.prev).unwrap_or_default();
+        let ideas: Vec<&str> = points.key_ideas.iter().map(String::as_str).collect();
+        let new_ideas = llm::fresh(prev.key_ideas.iter().map(String::as_str), &ideas);
+        let whats: Vec<&str> = points.tasks.iter().map(|t| t.what.as_str()).collect();
+        let new_tasks = llm::fresh(prev.tasks.iter().map(|t| t.what.as_str()), &whats);
+        let spot = st.spot;
+        let live = self
+            .apps
+            .iter()
+            .filter(|a| d.args.apps.contains(&a.bundle))
+            .chain(
+                self.inputs
+                    .iter()
+                    .filter(|a| d.args.devices.contains(&a.bundle)),
+            )
+            .map(|a| strip::Source {
+                name: a.name.clone(),
+                icon: a.icon.as_ref().map(|t| t.id()),
+                symbol: a.symbol,
+                levels: a
+                    .meter
+                    .as_ref()
+                    .and_then(|k| self.meters.get(k)?.as_ref())
+                    .map(Meter::levels),
+            })
+            .collect();
+        strip::View {
+            panel,
+            notch: spot.and_then(|s| s.notch),
+            header: spot.map_or(40.0, |s| s.top as f32),
+            device: d.args.name.clone(),
+            sources: self.sources(&d.args),
+            shortcut: d.args.shortcut.clone(),
+            not_running: self.not_running(&d.args),
+            elapsed,
+            notes_on: self.llm.enabled,
+            notes_error: d.notes.points.error.clone(),
+            ideas: ideas
+                .iter()
+                .zip(new_ideas)
+                .rev()
+                .map(|(t, new)| strip::Idea {
+                    text: t.to_string(),
+                    new,
+                })
+                .collect(),
+            tasks: points
+                .tasks
+                .iter()
+                .zip(new_tasks)
+                .map(|(t, new)| strip::TaskRow {
+                    mine: llm::is_mine(&t.who, &self.user_name),
+                    who: t.who.clone(),
+                    what: t.what.clone(),
+                    when: t.when.clone(),
+                    new,
+                })
+                .collect(),
+            summary: d.notes.summary.text.clone(),
+            done: text,
+            partial,
+            lang: lang_name(&self.transcript_lang),
+            devices: self
+                .devices
+                .iter()
+                .map(|d| strip::DeviceRow {
+                    name: d.args.name.clone(),
+                    sources: self.sources(&d.args),
+                    not_running: self.not_running(&d.args),
+                })
+                .collect(),
+            selected: i,
+            live,
+            saves_to: self.record_dir.clone(),
+        }
+    }
+
+    /// Draw the strip (an always-on-top egui viewport) and act on its clicks.
+    fn strip_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        let mut view = self.strip_view();
+        let demo = std::env::var("RECORDR_DEMO").ok();
+        if let Some(name) = &demo {
+            strip::demo(name, &mut view);
+        }
+        if shot_mode() {
+            // eframe can't screenshot an immediate viewport: draw the strip in the main window.
+            let mut size = egui::Vec2::ZERO;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| size = strip::show(ui, &view).1);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            strip::maybe_screenshot(ctx);
+            return;
+        }
+        let mut out = (vec![], egui::Vec2::ZERO);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("strip"),
+            egui::ViewportBuilder::default()
+                .with_title(strip::TITLE)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_active(false)
+                .with_inner_size([800.0, 180.0]),
+            |ui, _| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| out = strip::show(ui, &view));
+            },
+        );
+        let (acts, size) = out;
+        self.strip.size = (size.x as f64, size.y as f64);
+        if demo.is_some() {
+            return; // fake data: clicks do nothing
+        }
+        for a in acts {
+            self.strip_action(a);
+        }
+    }
+
+    fn strip_action(&mut self, a: strip::Action) {
+        use strip::Action as A;
+        let i = self.strip_device();
+        match a {
+            A::Record => {
+                self.strip.choosing = false;
+                if let Err(e) =
+                    self.devices[i].toggle_record(&self.record_dir, &self.transcript_lang)
+                {
+                    self.error = Some(e);
+                    tray::show(); // the error is on the device page
+                    self.settings_open = false;
+                } else {
+                    self.strip.show();
+                }
+            }
+            A::Stop => {
+                self.strip.stopping = i;
+                self.strip.stop.start(Instant::now());
+            }
+            A::StopNow => {
+                if self.strip.stop.running() {
+                    self.devices[self.strip.stopping].stop_recording();
+                } else {
+                    // The silence prompt: every recording has been silent, so stop them all.
+                    self.devices.iter_mut().for_each(Device::stop_recording);
+                }
+                self.strip.stop.cancel();
+                self.silence_prompt = false;
+            }
+            A::Keep => {
+                self.strip.stop.cancel();
+                self.silence_prompt = false;
+            }
+            A::Hide => self.strip.hidden = true,
+            A::Show => self.strip.hidden = false,
+            A::Close => (self.strip.shown, self.strip.choosing) = (false, false),
+            A::Devices => {
+                self.selected = i;
+                self.settings_open = false;
+                tray::show();
+            }
+            A::Settings => {
+                self.settings_open = true;
+                tray::show();
+            }
+            A::Choose(on) => self.strip.choosing = on,
+            A::Select(k) => self.selected = k,
+            A::NewDevice => {
+                self.add_device();
+                self.settings_open = false;
+                self.strip.choosing = false;
+                tray::show();
+            }
+            A::DeleteAfter(on) => self.speakr.delete_after = on,
+            A::Upload | A::SkipUpload => {
+                let Some((path, _)) =
+                    (!self.to_upload.is_empty()).then(|| self.to_upload.remove(0))
+                else {
+                    return;
+                };
+                if a == A::SkipUpload {
+                    return;
+                }
                 let started = if self.speakr.server.trim().is_empty()
                     || self.speakr_token.trim().is_empty()
                 {
@@ -665,71 +946,17 @@ impl App {
                     Err(e) => self.upload_result = Some(e),
                 }
             }
-        }
-    }
-
-    /// The LLM's notes (key ideas, tasks, summary) in the middle, the raw transcript in a
-    /// collapsible right panel, for the device that's recording (else the last one selected).
-    fn live_room(&mut self, ui: &mut egui::Ui) {
-        let i = self
-            .devices
-            .iter()
-            .position(|d| d.rec.is_some())
-            .unwrap_or(self.selected);
-        let Some(d) = self.devices.get_mut(i) else {
-            return;
-        };
-        let (enabled, lang, dir, error, open) = (
-            self.llm.enabled,
-            &mut self.transcript_lang,
-            &self.record_dir,
-            &mut self.error,
-            &mut self.transcript_open,
-        );
-        if *open {
-            let w = ui.available_width() * 0.3;
-            egui::Panel::right("transcript")
-                .resizable(true)
-                .default_size(w)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading("Transcript");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // ponytail: the recognizer is set up when recording starts; switching live means restarting it.
-                            egui::ComboBox::from_id_salt("transcript_lang")
-                                .selected_text(lang_name(lang))
-                                .show_ui(ui, |ui| lang_picker(ui, lang))
-                                .response
-                                .on_hover_text(
-                                    "Language you speak. Applies from the next recording.",
-                                );
-                        });
-                    });
-                    ui.separator();
-                    transcript_view(ui, d);
-                });
-        }
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(&d.args.name);
-                record_button(ui, d, dir, lang, error);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if *open {
-                        "Transcript ▸"
-                    } else {
-                        "◂ Transcript"
-                    };
-                    if ui.selectable_label(*open, label).clicked() {
-                        *open = !*open;
-                    }
-                });
-            });
-            if let Some(e) = error.as_deref() {
-                ui.colored_label(CINNABAR, e);
+            A::CancelUpload => {
+                if let Some(up) = self.upload.take() {
+                    let name = file_name(&up.path);
+                    up.cancel();
+                    self.upload_result = Some(format!(
+                        "Upload of {name} cancelled. The local file was kept."
+                    ));
+                }
             }
-            ui.separator();
-            notes_view(ui, d, enabled);
-        });
+            A::Dismiss => self.upload_result = None,
+        }
     }
 
     fn add_device(&mut self) {
@@ -750,26 +977,55 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Transparent, so the strip's rounded corners are (the main window's panels cover it).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     /// Runs every frame, and also while the window is hidden (unlike `ui`).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(h) = &mut self.hotkeys {
             if let Some(result) = h.sync(&self.devices) {
                 self.shortcut_error = result;
             }
-            for i in h.take_pressed() {
-                if let Some(Err(e)) = self
-                    .devices
-                    .get_mut(i)
-                    .map(|d| d.toggle_record(&self.record_dir, &self.transcript_lang))
-                {
-                    self.error = Some(e);
+            let (pressed, hide) = h.take_pressed();
+            for i in pressed {
+                let Some(d) = self.devices.get_mut(i) else {
+                    continue;
+                };
+                if d.rec.is_some() {
+                    // Stopping waits STOP_GRACE, like the strip's Stop.
+                    self.strip.stopping = i;
+                    self.strip.stop.start(Instant::now());
+                    self.strip.hidden = false;
+                } else {
+                    match d.toggle_record(&self.record_dir, &self.transcript_lang) {
+                        Ok(()) => self.strip.show(),
+                        Err(e) => self.error = Some(e),
+                    }
                 }
             }
+            if hide {
+                if self.devices.iter().any(|d| d.rec.is_some()) {
+                    self.strip.hidden = !self.strip.hidden;
+                } else if self.strip.shown {
+                    self.strip.shown = false;
+                } else {
+                    self.strip.show();
+                }
+            }
+        }
+        let now = Instant::now();
+        if self.strip.stop.due(now)
+            && let Some(d) = self.devices.get_mut(self.strip.stopping)
+        {
+            d.stop_recording();
         }
         self.collect_recordings(ctx);
         self.check_silence(ctx);
         self.update_notes(ctx);
         self.handle_window(ctx);
+        self.tick_strip(ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -792,38 +1048,44 @@ impl eframe::App for App {
             speakr::save_token(&self.speakr_token);
         }
         eframe::set_value(storage, SHOW_IN, &self.show_in);
+        eframe::set_value(storage, USER_NAME, &self.user_name);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.speakr_dialog(&ui.ctx().clone());
-        self.silence_dialog(&ui.ctx().clone());
+        self.strip_ui(ui);
+        if shot_mode() {
+            return;
+        }
         self.update_meters(&ui.ctx().clone());
         egui::Panel::left("devices")
             .resizable(false)
             .exact_size(180.0)
             .show(ui, |ui| {
-                let room = self.live_room && !self.settings_open;
-                if ui.selectable_label(room, "◉ Live room").clicked() {
-                    self.live_room = true;
-                    self.settings_open = false;
+                if ui
+                    .selectable_label(false, "◉ Live room")
+                    .on_hover_text("Opens the strip under the camera.")
+                    .clicked()
+                {
+                    self.strip.show();
+                    self.strip.hidden = false;
                 }
                 ui.separator();
                 ui.heading("Devices");
                 for (i, d) in self.devices.iter().enumerate() {
                     let dot = if d.live.is_some() { "● " } else { "○ " };
-                    let current = i == self.selected && !self.settings_open && !self.live_room;
+                    let current = i == self.selected && !self.settings_open;
                     if ui
                         .selectable_label(current, format!("{dot}{}", d.args.name))
                         .clicked()
                     {
                         self.selected = i;
-                        (self.settings_open, self.live_room) = (false, false);
+                        self.settings_open = false;
                     }
                 }
                 ui.separator();
                 if ui.button("+ New device").clicked() {
                     self.add_device();
-                    (self.settings_open, self.live_room) = (false, false);
+                    self.settings_open = false;
                 }
                 let missing = self.perms.contains(&Perm::Denied);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -920,6 +1182,10 @@ impl eframe::App for App {
                 );
                 ui.add_enabled_ui(self.llm.enabled, |ui| {
                     egui::Grid::new("llm").num_columns(2).show(ui, |ui| {
+                        ui.label("Your name");
+                        ui.text_edit_singleline(&mut self.user_name)
+                            .on_hover_text("Tasks given to this name are highlighted in the strip.");
+                        ui.end_row();
                         ui.label("Provider");
                         let before = self.llm.provider;
                         egui::ComboBox::from_id_salt("provider")
@@ -1007,10 +1273,6 @@ impl eframe::App for App {
             return;
         }
 
-        if self.live_room {
-            self.live_room(ui);
-            return;
-        }
         egui::CentralPanel::default().show(ui, |ui| {
             let (mut delete, mut refresh) = (false, false);
             let many = self.devices.len() > 1;
@@ -1218,86 +1480,6 @@ impl eframe::App for App {
     }
 }
 
-/// Open at login via SMAppService (macOS 13+). Only works from a .app bundle; no-op for `cargo run`.
-/// Returns whether it registered; false means try again next launch.
-/// The LLM's notes on a device's transcript: key ideas and tasks (refreshed often), then the
-/// summary.
-fn notes_view(ui: &mut egui::Ui, d: &Device, enabled: bool) {
-    if !enabled {
-        ui.weak(
-            "Set up an LLM in Settings to get key ideas, tasks and a summary while you record.",
-        );
-        return;
-    }
-    let heading = |ui: &mut egui::Ui, title: &str, note: &llm::Note| {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new(title).color(CORAL));
-            if note.busy() {
-                ui.spinner();
-            }
-        });
-        if let Some(e) = &note.error {
-            ui.colored_label(CINNABAR, e.as_str());
-        }
-    };
-    let (points, summary) = (&d.notes.points, &d.notes.summary);
-    let parsed = llm::Points::parse(&points.text);
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            heading(ui, "Key ideas", points);
-            match &parsed {
-                _ if points.text.is_empty() => {
-                    ui.weak("They show up a few seconds into the recording.");
-                }
-                None => {
-                    ui.label(points.text.as_str()); // not JSON: show it as it came
-                }
-                Some(p) if p.key_ideas.is_empty() => {
-                    ui.weak("None yet.");
-                }
-                Some(p) => {
-                    for idea in &p.key_ideas {
-                        ui.label(format!("•  {idea}"));
-                    }
-                }
-            }
-            heading(ui, "Tasks", points);
-            match &parsed {
-                Some(p) if !p.tasks.is_empty() => {
-                    egui::Grid::new("tasks")
-                        .num_columns(3)
-                        .spacing([16.0, 6.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for t in &p.tasks {
-                                ui.label(if t.who.trim().is_empty() {
-                                    "?"
-                                } else {
-                                    t.who.as_str()
-                                });
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&t.what).strong()).wrap(),
-                                );
-                                ui.weak(t.when.as_str());
-                                ui.end_row();
-                            }
-                        });
-                }
-                _ => {
-                    ui.weak("None yet.");
-                }
-            }
-            heading(ui, "Summary", summary);
-            if summary.text.is_empty() {
-                ui.weak("Updated every minute and a half.");
-            } else {
-                ui.label(summary.text.as_str());
-            }
-        });
-}
-
 // ponytail: a short fixed list; SpeechTranscriber.supportedLocales if people need more.
 const LANGS: [(&str, &str); 3] = [
     ("", "System language"),
@@ -1345,28 +1527,18 @@ fn record_button(
     }
 }
 
-/// A device's live transcript, following the newest words.
-fn transcript_view(ui: &mut egui::Ui, d: &Device) {
-    let text = d.transcript.lock().unwrap().show();
-    if d.rec.is_some() {
-        ui.ctx().request_repaint_after(Duration::from_millis(300));
-    }
-    egui::ScrollArea::vertical()
-        .stick_to_bottom(true)
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            if text.is_empty() {
-                ui.weak(if d.rec.is_some() {
-                    "Listening…"
-                } else {
-                    "Record to see a live transcript here."
-                });
-            } else {
-                ui.label(text);
-            }
-        });
+/// `RECORDR_SHOT=<file.png>`: draw only the strip (see `strip::maybe_screenshot`).
+fn shot_mode() -> bool {
+    std::env::var_os("RECORDR_SHOT").is_some()
 }
 
+/// `RECORDR_STATE=<file>`: a dev run with its own saved state (and no Keychain, see speakr.rs).
+pub fn dev_state() -> Option<std::path::PathBuf> {
+    std::env::var_os("RECORDR_STATE").map(Into::into)
+}
+
+/// Open at login via SMAppService (macOS 13+). Only works from a .app bundle; no-op for `cargo run`.
+/// Returns whether it registered; false means try again next launch.
 fn register_login_item() -> bool {
     if !std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/")) {
         return false;
