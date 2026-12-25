@@ -1893,3 +1893,67 @@ fn recording_icon_is_red() {
     );
     assert_eq!(reddish(false), 0, "idle icon should stay a plain template");
 }
+
+#[test]
+fn loads_devices_saved_by_older_versions() {
+    struct Saved(&'static str);
+    impl eframe::Storage for Saved {
+        fn get_string(&self, _: &str) -> Option<String> {
+            Some(self.0.into())
+        }
+        fn set_string(&mut self, _: &str, _: String) {}
+        fn remove_string(&mut self, _: &str) {}
+        fn flush(&mut self) {}
+    }
+    // A device as recordr saved it before input names (RON, as eframe writes it), with a helper
+    // id picked from the old tiles and a microphone that is now unplugged.
+    let old = Saved(
+        r#"[(name:"Meeting",apps:["com.hnc.Discord.helper.Renderer","us.zoom.xos"],system:false,devices:["AppleUSBAudioEngine:Acme:Mic:1234:1"],mute:true,shortcut:"Option+Cmd+R")]"#,
+    );
+    let saved: Vec<RunArgs> = eframe::get_value(&old, KEY).expect("old devices load");
+    let args = &saved[0];
+    // It records the same sources: the saved ids are kept as they were.
+    assert_eq!(
+        args.apps,
+        ["com.hnc.Discord.helper.Renderer", "us.zoom.xos"]
+    );
+    assert_eq!(args.devices, ["AppleUSBAudioEngine:Acme:Mic:1234:1"]);
+    assert!(args.mute && args.input_names.is_empty());
+    // And it reads as one row per app, with a plain name for the unplugged mic.
+    let entry = |bundle: &str, name: &str| AppEntry {
+        bundle: bundle.into(),
+        name: name.into(),
+        playing: false,
+        icon: None,
+        symbol: false,
+        meter: None,
+    };
+    let app = App {
+        apps: vec![entry("com.hnc.Discord", "Discord")],
+        procs: vec![
+            "com.hnc.Discord.helper.Renderer".into(),
+            "com.hnc.Discord.helper.GPU".into(),
+        ],
+        ..Default::default()
+    };
+    let rows: Vec<(String, Option<String>)> = app
+        .source_rows(args)
+        .into_iter()
+        .map(|r| (r.name, r.note))
+        .collect();
+    let row = |n: &str, note: Option<&str>| (n.to_string(), note.map(String::from));
+    assert_eq!(
+        rows,
+        [
+            row("Discord", None),
+            row("xos", Some("Not running")),
+            row("USB microphone", Some("Not connected")),
+        ]
+    );
+    assert_eq!(app.not_connected(args), ["USB microphone"]);
+    // Removing the Discord row removes the old helper id with it.
+    assert_eq!(
+        app.owner_key("com.hnc.Discord.helper.Renderer"),
+        "com.hnc.Discord"
+    );
+}
