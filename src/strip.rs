@@ -7,7 +7,9 @@
 //! - hover is polled from the global mouse position: an inactive app gets no mouse-moved events.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -18,7 +20,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSColor, NSEvent, NSScreen, NSWindow, NSWindowCollectionBehavior,
+    NSApplication, NSApplicationActivationOptions, NSColor, NSEvent, NSRunningApplication,
+    NSScreen, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -36,8 +39,58 @@ pub fn window() -> Option<Retained<NSWindow>> {
         .find(|w| w.title().to_string() == TITLE)
 }
 
-/// winit's windows always say yes to becoming key. Make the strip say no, so clicking it never
-/// takes the keyboard from the app in front. (Swapping the window's class instead breaks KVO.)
+/// The strip may take the keyboard: only while one of its text fields or the shortcut capture
+/// is active (`take_keyboard` / `give_back_keyboard`).
+static KEYS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // The app that had the keyboard before the strip took it, to give it back.
+    static PREV: RefCell<Option<Retained<NSRunningApplication>>> = const { RefCell::new(None) };
+}
+
+/// Take the keyboard for a text field: recordr becomes the active app and the strip the key
+/// window. No Space switch: the strip is on every Space and recordr has no other window.
+pub fn take_keyboard(w: &NSWindow) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    KEYS.store(true, Relaxed);
+    let me = NSRunningApplication::currentApplication().processIdentifier();
+    let front = NSWorkspace::sharedWorkspace().frontmostApplication();
+    if let Some(f) = front.filter(|f| f.processIdentifier() != me) {
+        PREV.set(Some(f));
+    }
+    let _: () = unsafe { objc2::msg_send![w, _setPreventsActivation: false] };
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    w.makeKeyAndOrderFront(None);
+}
+
+/// Done typing (Return, Esc, a click elsewhere in the strip): hand the keyboard back to the app
+/// that had it. After a click outside the strip, the app clicked takes it: recordr only steps
+/// aside, so the previous app doesn't snatch it back.
+pub fn give_back_keyboard(clicked_outside: bool) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    KEYS.store(false, Relaxed);
+    let prev = PREV.take();
+    let app = NSApplication::sharedApplication(mtm);
+    if clicked_outside {
+        app.deactivate();
+    } else if app.isActive() {
+        match prev {
+            Some(p) => {
+                p.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+            None => app.deactivate(),
+        }
+    }
+}
+
+/// winit's windows always say yes to becoming key. Make the strip say no unless a text field
+/// wants the keyboard, so clicking it never takes the keyboard from the app in front.
+/// (Swapping the window's class instead breaks KVO.)
 fn never_key() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -50,7 +103,7 @@ fn never_key() {
             ) -> Option<Imp>;
         }
         extern "C-unwind" fn can(this: &NSWindow, _: Sel) -> Bool {
-            Bool::new(this.title().to_string() != TITLE)
+            Bool::new(KEYS.load(Relaxed) || this.title().to_string() != TITLE)
         }
         let Some(cls) = AnyClass::get(c"WinitWindow") else {
             return;
@@ -67,7 +120,7 @@ fn never_key() {
 pub fn configure(w: &NSWindow) {
     never_key();
     // ponytail: private API (what NSPanel's non-activating style uses); an NSPanel host if it ever breaks.
-    let _: () = unsafe { objc2::msg_send![w, _setPreventsActivation: true] };
+    let _: () = unsafe { objc2::msg_send![w, _setPreventsActivation: !KEYS.load(Relaxed)] };
     if w.level() == 25 {
         return;
     }
@@ -150,7 +203,15 @@ pub struct Strip {
     pub stop: Stops,
     pub size: (f64, f64), // what the last frame drew
     pub hover: bool,
-    pressed: bool, // a mouse button was down at the last tick: only new clicks count
+    pub open: bool, // Devices or Settings open in the strip (`page`); folded keeps `page`
+    pub page: Page,
+    pub renaming: bool,        // the selected device's name is being edited
+    pub focus_name: bool,      // give the name field the keyboard on the next frame
+    pub show_background: bool, // "Background processes" unfolded
+    pub filter: String,        // "Filter sources"
+    pub keyboard: bool,        // the strip holds the keyboard (a field is active)
+    pub drop_focus: bool,      // end any text editing on the next frame
+    pressed: bool,             // a mouse button was down at the last tick: only new clicks count
 }
 
 impl Strip {
@@ -161,8 +222,9 @@ impl Strip {
     }
 
     /// Every frame, from `App::logic` (so also while the main window is hidden): order the
-    /// window in or out, keep it hung from the top of its screen, poll hover, and close it on a
-    /// click outside when `dismissable`.
+    /// window in or out, keep it hung from the top of its screen, poll hover. A click outside
+    /// folds an open Devices or Settings back to the strip, and otherwise closes the strip when
+    /// `dismissable`.
     pub fn tick(&mut self, dismissable: bool) {
         let Some(w) = window() else {
             return;
@@ -178,8 +240,12 @@ impl Strip {
         }
         self.hover = self.shown && mouse_over(&w);
         let pressed = NSEvent::pressedMouseButtons() != 0;
-        if dismissable && pressed && !self.pressed && !self.hover {
-            (self.shown, self.choosing) = (false, false);
+        if pressed && !self.pressed && !self.hover && self.shown {
+            if self.open || self.keyboard {
+                (self.open, self.renaming, self.drop_focus) = (false, false, true);
+            } else if dismissable {
+                (self.shown, self.choosing) = (false, false);
+            }
         }
         self.pressed = pressed;
         set_shown(&w, self.shown);
@@ -270,6 +336,77 @@ pub struct DeviceRow {
     pub name: String,
     pub sources: String,
     pub not_running: Vec<String>,
+    pub status: String, // "Stopped, 2 sources", "Live, all audio", "Recording 12:34"
+    pub live: bool,
+    pub recording: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Page {
+    #[default]
+    Devices,
+    Settings,
+}
+
+/// A permission's state, from TCC.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Perm {
+    #[default]
+    Unknown,
+    Granted,
+    Denied,
+}
+
+/// One source row in Devices: an app (all its processes) or an input.
+pub struct Row {
+    pub key: String, // bundle id, or input uid
+    pub input: bool,
+    pub name: String,
+    pub icon: Option<egui::TextureId>,
+    pub symbol: bool,
+    pub levels: Option<[f32; 2]>,
+    pub note: Option<String>, // "Not running", "Not connected", "No meter": in place of the meter
+}
+
+/// The selected device in Devices. Fields marked "edited" are written back by `App`.
+#[derive(Default)]
+pub struct DevicePage {
+    pub name: String, // edited while `renaming`
+    pub status: String,
+    pub live: bool,
+    pub recording: Option<String>, // the file being written
+    pub mute: bool,                // edited
+    pub system: bool,              // edited
+    pub shortcut: String,
+    pub capturing: bool,
+    pub warnings: Vec<String>, // white bars
+    pub errors: Vec<String>,
+    pub mine: Vec<Row>,
+    pub apps: Vec<Row>,       // available apps
+    pub background: Vec<Row>, // available processes without an app
+    pub inputs: Vec<Row>,     // available inputs
+    pub can_delete: bool,
+}
+
+/// Settings. Everything but `perms` and `cli` is edited in place and written back by `App`.
+#[derive(Default)]
+pub struct SettingsPage {
+    pub show_in: usize, // 0 Dock and menu bar, 1 Dock only, 2 Menu bar only
+    pub continuity: bool,
+    pub folder: String,
+    pub lang: String,
+    pub silence: bool,
+    pub perms: [Perm; 3],
+    pub cli: bool,
+    pub speakr: bool,
+    pub server: String,
+    pub token: String,
+    pub notes: bool,
+    pub user: String,
+    pub provider: crate::llm::Provider,
+    pub llm_server: String,
+    pub model: String,
+    pub key: String,
 }
 
 pub struct Source {
@@ -293,6 +430,7 @@ pub enum Panel {
     Silence { since: Duration },
     Upload { label: String, step: Upload },
     Dot { hover: bool },
+    Page(Page),
 }
 
 /// Everything the strip draws. Built by `App` from its state (or by `demo`).
@@ -301,9 +439,11 @@ pub struct View {
     pub notch: Option<f64>, // camera housing width; None = no notch, the clock takes its place
     pub header: f32,        // height of the band beside the camera
     pub device: String,
-    pub sources: String,
+    pub sources: Vec<String>, // names, for the closed strip
     pub shortcut: String,
     pub not_running: Vec<String>,
+    pub not_connected: Vec<String>,
+    pub recording: bool,
     pub elapsed: Duration,
     pub notes_on: bool,
     pub notes_error: Option<String>,
@@ -317,9 +457,16 @@ pub struct View {
     pub selected: usize,
     pub live: Vec<Source>, // the selected device's sources, with meters
     pub saves_to: String,
+    pub max_h: f32, // the tallest the strip may get (its screen minus 200 pt)
+    pub show_background: bool,
+    pub filter: String, // edited
+    pub renaming: bool,
+    pub focus_name: bool,
+    pub dev: DevicePage,
+    pub set: SettingsPage,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Record,
     Stop,
@@ -338,12 +485,31 @@ pub enum Action {
     DeleteAfter(bool),
     CancelUpload,
     Dismiss,
+    Page(Page),
+    Done,
+    Start(usize),
+    StopDevice(usize),
+    Delete,
+    Add { key: String, input: bool },
+    Remove { key: String, input: bool },
+    Rename(bool),
+    Capture,
+    Shortcut(Option<String>), // the captured shortcut; None = cancelled
+    ClearShortcut,
+    Background(bool),
+    Reveal(String),
+    ShowFolder,
+    ChooseFolder,
+    OpenPerm(usize),
+    InstallCli,
+    PasteToken,
+    PasteKey,
 }
 
 // ---- Drawing ------------------------------------------------------------------------------
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, RichText, Sense,
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Rect, RichText, Sense,
     Stroke, Vec2, pos2, text::LayoutJob, vec2,
 };
 
@@ -495,7 +661,7 @@ fn splits_last_sentence() {
 impl View {
     fn width(&self) -> f32 {
         match self.panel {
-            Panel::Choose | Panel::Recording { open: true } => WIDE,
+            Panel::Choose | Panel::Recording { open: true } | Panel::Page(_) => WIDE,
             Panel::Dot { hover: true } => 600.0,
             Panel::Dot { hover: false } => self.notch.unwrap_or(0.0) as f32 + 112.0,
             _ => NARROW,
@@ -504,7 +670,7 @@ impl View {
 }
 
 /// Draw the strip; returns what was clicked and the size the window should have.
-pub fn show(ui: &mut egui::Ui, v: &View) -> (Vec<Action>, Vec2) {
+pub fn show(ui: &mut egui::Ui, v: &mut View) -> (Vec<Action>, Vec2) {
     let mut acts = vec![];
     let width = v.width();
     let bg = ui.max_rect();
@@ -524,59 +690,76 @@ pub fn show(ui: &mut egui::Ui, v: &View) -> (Vec<Action>, Vec2) {
         B,
     );
     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-    let wv = &mut ui.visuals_mut().widgets;
-    for w in [&mut wv.inactive, &mut wv.hovered, &mut wv.active] {
+    let vis = ui.visuals_mut();
+    vis.text_cursor.stroke = Stroke::new(2.0, RED); // red is for recording, and the text cursor
+    vis.selection.bg_fill = Color32::from_gray(90);
+    vis.selection.stroke.color = W;
+    vis.window_fill = B; // the Provider menu
+    vis.window_stroke = Stroke::new(1.0, GREY);
+    vis.extreme_bg_color = B;
+    let wv = &mut vis.widgets;
+    for w in [
+        &mut wv.inactive,
+        &mut wv.hovered,
+        &mut wv.active,
+        &mut wv.open,
+    ] {
         (w.bg_fill, w.bg_stroke) = (B, Stroke::new(1.5, W)); // the Speakr checkbox
+        w.weak_bg_fill = B;
         w.fg_stroke.color = W;
     }
+    wv.hovered.weak_bg_fill = Color32::from_gray(40);
     ui.set_width(width);
+    // The window is as tall as the last frame drew: let this frame draw taller (a scroll area
+    // would otherwise never grow past it).
+    ui.set_max_height(v.max_h.max(bg.height()));
     if let Panel::Dot { hover } = v.panel {
         dot(ui, v, hover, width, &mut acts);
         return (acts, vec2(width, v.header));
     }
     let a = |acts: &mut Vec<Action>, x| acts.push(x);
-    let rec_links: &[(&str, Action)] = &[
+    let rec_links = [
         ("Hide", Action::Hide),
         ("Devices", Action::Devices),
         ("Stop", Action::Stop),
     ];
-    let idle_links: &[(&str, Action)] = &[("Hide", Action::Close), ("Devices", Action::Devices)];
+    let idle_links = [("Hide", Action::Close), ("Devices", Action::Devices)];
     let recording = format!("Recording {}", v.device);
+    let rec = Status::Rec(&recording);
     match &v.panel {
         Panel::Idle | Panel::Choose => {
-            header(ui, v, width, Status::Idle, idle_links, false, &mut acts)
+            header(ui, v, width, Status::Idle, &idle_links, None, &mut acts)
         }
-        Panel::Recording { .. } => header(
-            ui,
-            v,
-            width,
-            Status::Rec(&recording),
-            rec_links,
-            true,
-            &mut acts,
-        ),
-        Panel::Stopping { .. } | Panel::Silence { .. } => header(
-            ui,
-            v,
-            width,
-            Status::Rec(&recording),
-            &rec_links[..2],
-            false,
-            &mut acts,
-        ),
+        Panel::Recording { .. } => header(ui, v, width, rec, &rec_links, Some(2), &mut acts),
+        Panel::Stopping { .. } | Panel::Silence { .. } => {
+            header(ui, v, width, rec, &rec_links[..2], None, &mut acts)
+        }
         Panel::Upload { label, .. } => header(
             ui,
             v,
             width,
             Status::Plain(label),
             &[("Devices", Action::Devices)],
-            true,
+            Some(0),
             &mut acts,
         ),
+        Panel::Page(page) => {
+            let mut links = vec![
+                ("Devices", Action::Page(Page::Devices)),
+                ("Settings", Action::Page(Page::Settings)),
+                ("Done", Action::Done),
+            ];
+            if v.recording {
+                links.push(("Stop", Action::Stop));
+            }
+            let status = if v.recording { rec } else { Status::Idle };
+            let current = (*page == Page::Settings) as usize;
+            header(ui, v, width, status, &links, Some(current), &mut acts);
+        }
         Panel::Dot { .. } => unreachable!(),
     }
     // The red line under the header: recording, shrinking while Stop counts down.
-    if !matches!(v.panel, Panel::Idle | Panel::Choose | Panel::Upload { .. }) {
+    if v.recording && !matches!(v.panel, Panel::Upload { .. }) {
         let (r, _) = ui.allocate_exact_size(vec2(width, 3.0), Sense::hover());
         let frac = match v.panel {
             Panel::Stopping { left } => left.as_secs_f32() / STOP_GRACE.as_secs_f32(),
@@ -647,6 +830,8 @@ pub fn show(ui: &mut egui::Ui, v: &View) -> (Vec<Action>, Vec2) {
                     });
                 }
                 Panel::Upload { step, .. } => upload(ui, step, &mut acts),
+                Panel::Page(Page::Devices) => devices_page(ui, v, inner, &mut acts),
+                Panel::Page(Page::Settings) => settings_page(ui, v, inner, &mut acts),
                 Panel::Dot { .. } => {}
             }
         });
@@ -670,7 +855,7 @@ fn header(
     width: f32,
     status: Status,
     links: &[(&str, Action)],
-    underline: bool,
+    underline: Option<usize>, // this link is underlined, in bold
     acts: &mut Vec<Action>,
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, v.header), Sense::hover());
@@ -724,9 +909,10 @@ fn header(
     {
         ui.add_space(PAD);
         for (i, (s, act)) in links.iter().enumerate().rev() {
-            let last = i == links.len() - 1;
-            let t = if last && underline {
+            let t = if underline == Some(i) {
                 rich(*s, bold(14.5), W).underline()
+            } else if *s == "Stop" {
+                rich(*s, bold(14.5), W)
             } else {
                 rich(*s, sans(14.5), W)
             };
@@ -735,7 +921,7 @@ fn header(
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                acts.push(*act);
+                acts.push(act.clone());
             }
             ui.add_space(14.0);
         }
@@ -743,53 +929,137 @@ fn header(
 }
 
 fn idle(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
+    let rec_w = 170.0;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(inner - 200.0);
+            ui.set_width(inner - rec_w - 16.0);
             line(ui, rich(&v.device, bold(46.0), W));
-            ui.horizontal(|ui| {
-                line(ui, rich(&v.sources, sans(15.0), W));
-                ui.add_space(16.0);
-                if link(ui, "Change device", bold(14.0)) {
-                    acts.push(Action::Choose(true));
-                }
-            });
         });
-        ui.with_layout(Layout::top_down(Align::Max), |ui| {
-            if record_button(ui, vec2(170.0, 52.0)) {
-                acts.push(Action::Record);
-            }
-            if !v.shortcut.is_empty() {
-                ui.label(rich(&v.shortcut, sans(13.0), W));
-            }
-        });
+        if record_button(ui, vec2(rec_w, 52.0)) {
+            acts.push(Action::Record);
+        }
     });
-    if !v.not_running.is_empty() {
-        ui.add_space(8.0);
-        egui::Frame::NONE
-            .fill(W)
-            .corner_radius(5.0)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(inner - 24.0);
-                line(
-                    ui,
-                    rich(
-                        format!("⚠  Not running: {}", v.not_running.join(", ")),
-                        bold(18.0),
-                        B,
-                    ),
-                );
-            });
-        wrap(
-            ui,
-            rich(
-                "Join the call first. Apps opened after you press Record aren't recorded.",
-                sans(13.0),
-                W,
-            ),
+    // Sources | Change device | shortcut: the last two have their room; the sources get what's
+    // left, as many whole names as fit, then "+3".
+    let (r, _) = ui.allocate_exact_size(vec2(inner, 22.0), Sense::hover());
+    let y = r.center().y;
+    if !v.shortcut.is_empty() {
+        let mut job = LayoutJob::simple_singleline(v.shortcut.clone(), sans(13.0), W);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rec_w);
+        let g = ui.painter().layout_job(job);
+        let at = pos2(r.right() - g.size().x, y - g.size().y / 2.0);
+        ui.painter().galley(at, g, W);
+    }
+    let change = ui
+        .painter()
+        .layout_no_wrap("Change device".into(), bold(14.0), W);
+    let link_rect = Rect::from_min_size(
+        pos2(
+            r.right() - rec_w - 16.0 - change.size().x,
+            y - change.size().y / 2.0,
+        ),
+        change.size(),
+    );
+    let resp = ui.put(
+        link_rect,
+        egui::Label::new(rich("Change device", bold(14.0), W).underline()).sense(Sense::click()),
+    );
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        acts.push(Action::Choose(true));
+    }
+    let room = link_rect.left() - r.left() - 16.0;
+    let measure = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.into(), sans(15.0), W)
+            .size()
+            .x
+    };
+    let more_w = measure(" +99");
+    let (shown, hidden) = fit_names(&v.sources, room, more_w, measure);
+    let mut job = LayoutJob::simple_singleline(shown, sans(15.0), W);
+    if hidden > 0 {
+        job.append(
+            &format!(" +{hidden}"),
+            0.0,
+            egui::TextFormat::simple(bold(15.0), W),
         );
     }
+    let g = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(pos2(r.left(), y - g.size().y / 2.0), g, W);
+    let bars = [
+        (
+            &v.not_running,
+            "Not running",
+            "Join the call first. Apps opened after you press Record aren't recorded.",
+        ),
+        (
+            &v.not_connected,
+            "Not connected",
+            "Plug it in before you press Record.",
+        ),
+    ];
+    for (names, what, hint) in bars {
+        if !names.is_empty() {
+            ui.add_space(8.0);
+            white_bar(ui, inner, &format!("{what}: {}", names.join(", ")), 18.0);
+            wrap(ui, rich(hint, sans(13.0), W));
+        }
+    }
+}
+
+/// As many whole names as fit in `width` ("A, B, C"), leaving `more_w` for "+N" when some
+/// don't; returns the text and how many were left out. Never cuts a name.
+fn fit_names(
+    names: &[String],
+    width: f32,
+    more_w: f32,
+    measure: impl Fn(&str) -> f32,
+) -> (String, usize) {
+    if measure(&names.join(", ")) <= width {
+        return (names.join(", "), 0);
+    }
+    let mut shown = names.len();
+    while shown > 0 && measure(&names[..shown].join(", ")) + more_w > width {
+        shown -= 1;
+    }
+    (names[..shown].join(", "), names.len() - shown)
+}
+
+#[test]
+fn fits_whole_names_then_counts_the_rest() {
+    let names: Vec<String> = [
+        "Discord",
+        "Google Chrome",
+        "Microsoft Teams",
+        "Zoom",
+        "Slack",
+    ]
+    .map(String::from)
+    .to_vec();
+    let len = |s: &str| s.len() as f32; // one unit per character
+    assert_eq!(fit_names(&names, 100.0, 4.0, len), (names.join(", "), 0));
+    let (shown, more) = fit_names(&names, 45.0, 4.0, len);
+    assert_eq!(
+        (shown.as_str(), more),
+        ("Discord, Google Chrome, Microsoft Teams", 2)
+    );
+    assert_eq!(fit_names(&names, 5.0, 4.0, len), (String::new(), 5));
+}
+
+/// A white warning bar: "⚠  text", black on white.
+fn white_bar(ui: &mut egui::Ui, width: f32, text: &str, size: f32) {
+    egui::Frame::NONE
+        .fill(W)
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            line(ui, rich(format!("⚠  {text}"), bold(size), B));
+        });
 }
 
 fn choose(ui: &mut egui::Ui, v: &View, inner: f32, acts: &mut Vec<Action>) {
@@ -1203,6 +1473,710 @@ fn upload(ui: &mut egui::Ui, step: &Upload, acts: &mut Vec<Action>) {
     }
 }
 
+// ---- Devices and Settings, inside the strip --------------------------------------------------
+
+const LIST_W: f32 = 252.0; // the device list in Devices
+const LINE: Color32 = Color32::from_gray(0x33);
+const TYPING: &str = "Typing goes to recordr until you press Return or Esc.";
+
+fn btn(ui: &mut egui::Ui, s: &str, filled: bool, size: Vec2, f: f32) -> bool {
+    let (fg, bg, stroke) = if filled {
+        (B, W, Stroke::NONE)
+    } else {
+        (W, B, Stroke::new(1.0, Color32::from_gray(200)))
+    };
+    ui.add(
+        egui::Button::new(rich(s, bold(f), fg))
+            .fill(bg)
+            .stroke(stroke)
+            .corner_radius(6.0)
+            .min_size(size),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
+}
+
+/// A switch: white knob left when off, black knob on white when on.
+fn switch(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+    }
+    let p = ui.painter();
+    let (fill, knob, x) = if *on {
+        (W, B, r.right() - 10.0)
+    } else {
+        (B, W, r.left() + 10.0)
+    };
+    p.rect(r, 10, fill, Stroke::new(1.5, W), egui::StrokeKind::Inside);
+    p.circle_filled(pos2(x, r.center().y), 6.0, knob);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// A checkbox: a white rounded square with a black tick, and its label in bold.
+fn check(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
+    let resp = ui
+        .horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            let p = ui.painter();
+            if *on {
+                p.rect_filled(r, 4, W);
+                let pts = [
+                    r.min + vec2(5.0, 10.5),
+                    r.min + vec2(8.5, 14.0),
+                    r.min + vec2(15.0, 6.5),
+                ];
+                p.line(pts.to_vec(), Stroke::new(2.0, B));
+            } else {
+                p.rect_stroke(r, 4, Stroke::new(1.5, W), egui::StrokeKind::Inside);
+            }
+            ui.label(rich(label, bold(15.0), W));
+        })
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *on = !*on;
+    }
+    resp.clicked()
+}
+
+/// A one-line text field: black with a grey outline, white while it has the keyboard. Esc puts
+/// the text back as it was; Return and a click elsewhere keep it.
+fn field(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: &mut String,
+    width: f32,
+    password: bool,
+    hint: &str,
+    f: FontId,
+) -> egui::Response {
+    let id = egui::Id::unique(("strip-field", id));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let (bg, fg, stroke) = if focused {
+        (W, B, Stroke::NONE)
+    } else {
+        (B, W, Stroke::new(1.0, Color32::from_gray(0x8A)))
+    };
+    let r = egui::Frame::NONE
+        .fill(bg)
+        .stroke(stroke)
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .password(password)
+                    .hint_text(rich(hint, sans(f.size), GREY))
+                    .font(f)
+                    .text_color(fg)
+                    .desired_width(width - 20.0),
+            )
+        })
+        .inner;
+    let orig = id.with("orig");
+    if r.gained_focus() {
+        ui.data_mut(|d| d.insert_temp(orig, text.clone()));
+    }
+    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if let Some(o) = ui.data(|d| d.get_temp::<String>(orig)) {
+            *text = o;
+        }
+    }
+    r
+}
+
+fn typing_hint(ui: &mut egui::Ui) {
+    ui.label(rich(TYPING, bold(13.0), W));
+}
+
+/// A row of choices; the chosen one filled white.
+fn choices(ui: &mut egui::Ui, current: usize, labels: &[&str]) -> Option<usize> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        for (i, l) in labels.iter().enumerate() {
+            if btn(ui, l, i == current, vec2(0.0, 30.0), 14.0) {
+                picked = Some(i);
+            }
+        }
+    });
+    picked
+}
+
+fn section(ui: &mut egui::Ui, s: &str) {
+    ui.label(rich(s, bold(20.0), W));
+}
+
+/// Left label of a settings row, `w` wide.
+fn label_w(ui: &mut egui::Ui, s: &str, w: f32) {
+    let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+    ui.painter().text(
+        pos2(r.left(), r.center().y),
+        Align2::LEFT_CENTER,
+        s,
+        sans(15.5),
+        W,
+    );
+}
+
+fn note(ui: &mut egui::Ui, s: &str) {
+    wrap(ui, rich(s, sans(13.0), GREY));
+}
+
+/// One source: icon, name, meter (or a note in its place), and Add or Remove.
+fn source_row(ui: &mut egui::Ui, r: &Row, button: Option<(&str, Action)>, acts: &mut Vec<Action>) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+    let y = rect.center().y;
+    let icon = Rect::from_center_size(pos2(rect.left() + 14.0, y), vec2(28.0, 28.0));
+    if let Some(t) = r.icon {
+        let img = egui::Image::new((t, icon.size()));
+        let img = if r.symbol { img.tint(W) } else { img };
+        img.paint_at(ui, icon);
+    } else {
+        // No icon: a monogram, so the column stays even.
+        let p = ui.painter();
+        p.rect_filled(icon, 7, Color32::from_gray(0x3A));
+        let letter: String = r.name.chars().take(1).collect();
+        p.text(icon.center(), Align2::CENTER_CENTER, letter, bold(15.0), W);
+    }
+    let meter_x = rect.left() + w * 0.64;
+    let p = ui.painter();
+    let mut job = LayoutJob::simple_singleline(r.name.clone(), bold(15.5), W);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(meter_x - rect.left() - 60.0);
+    let g = p.layout_job(job);
+    p.galley(pos2(rect.left() + 42.0, y - g.size().y / 2.0), g, W);
+    if let Some(n) = &r.note {
+        let c = if n == "No meter" { GREY } else { W };
+        p.text(pos2(meter_x, y), Align2::LEFT_CENTER, n, bold(13.5), c);
+    } else if let Some(l) = r.levels {
+        meter(p, pos2(meter_x, y - 4.0), l);
+    }
+    if let Some((label, act)) = button {
+        let b = Rect::from_min_size(pos2(rect.right() - 78.0, y - 14.0), vec2(78.0, 28.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(b));
+        if btn(&mut child, label, false, b.size(), 13.0) {
+            acts.push(act);
+        }
+    }
+    let (l, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    ui.painter().rect_filled(l, 0, LINE);
+}
+
+/// Two L/R bars, 170 pt long, white on dark grey.
+fn meter(p: &egui::Painter, at: egui::Pos2, levels: [f32; 2]) {
+    for (k, level) in levels.iter().enumerate() {
+        let track = Rect::from_min_size(at + vec2(0.0, 8.0 * k as f32), vec2(170.0, 5.0));
+        p.rect_filled(track, 2, Color32::from_gray(0x3A));
+        let mut bar = track;
+        bar.set_width(track.width() * level.clamp(0.0, 1.0).sqrt());
+        p.rect_filled(bar, 2, W);
+    }
+}
+
+fn devices_page(ui: &mut egui::Ui, v: &mut View, inner: f32, acts: &mut Vec<Action>) {
+    // Explicit column rects: inside `horizontal` a column may only be one row tall, which
+    // would squash the scroll area.
+    let o = ui.cursor().min;
+    let gap = 14.0;
+    let col = |x: f32, w: f32| {
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_size(pos2(x, o.y), vec2(w, v.max_h)))
+            .layout(Layout::top_down(Align::Min))
+    };
+    let mut left = ui.new_child(col(o.x, LIST_W));
+    device_list(&mut left, v, acts);
+    let w = inner - LIST_W - 2.0 * gap - 1.0;
+    let mut right = ui.new_child(col(o.x + LIST_W + 2.0 * gap + 1.0, w));
+    device_detail(&mut right, v, w, o.y, acts);
+    let bottom = left.min_rect().bottom().max(right.min_rect().bottom());
+    let x = o.x + LIST_W + gap;
+    ui.painter().vline(
+        x,
+        o.y - 8.0..=bottom,
+        Stroke::new(1.0, Color32::from_gray(0x4A)),
+    );
+    ui.allocate_rect(
+        Rect::from_min_max(o, pos2(o.x + inner, bottom)),
+        Sense::hover(),
+    );
+}
+
+fn device_list(ui: &mut egui::Ui, v: &View, acts: &mut Vec<Action>) {
+    for (i, d) in v.devices.iter().enumerate() {
+        let (r, resp) = ui.allocate_exact_size(vec2(LIST_W, 58.0), Sense::click());
+        let sel = i == v.selected;
+        let fg = if sel { B } else { W };
+        let p = ui.painter();
+        if sel {
+            p.rect_filled(r, 5, W);
+        }
+        let mut name = LayoutJob::simple_singleline(d.name.clone(), bold(18.0), fg);
+        name.wrap = egui::text::TextWrapping::truncate_at_width(LIST_W - 100.0);
+        let g = p.layout_job(name);
+        p.galley(r.min + vec2(14.0, 9.0), g, fg);
+        let mut x = r.left() + 14.0;
+        if d.recording {
+            p.circle_filled(pos2(x + 5.0, r.top() + 40.0), 5.0, RED);
+            x += 16.0;
+        }
+        p.text(
+            pos2(x, r.top() + 40.0),
+            Align2::LEFT_CENTER,
+            &d.status,
+            sans(13.0),
+            fg,
+        );
+        if !d.recording {
+            let b = Rect::from_min_size(
+                pos2(r.right() - 70.0, r.center().y - 14.0),
+                vec2(56.0, 28.0),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(b));
+            let (label, act) = if d.live {
+                ("Stop", Action::StopDevice(i))
+            } else {
+                ("Start", Action::Start(i))
+            };
+            let (bg, fg2) = if sel { (W, B) } else { (B, W) };
+            let border = if sel { B } else { Color32::from_gray(200) };
+            if child
+                .add(
+                    egui::Button::new(rich(label, bold(13.0), fg2))
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(6.0)
+                        .min_size(b.size()),
+                )
+                .clicked()
+            {
+                acts.push(act);
+            }
+        }
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            acts.push(Action::Select(i));
+        }
+        ui.add_space(4.0);
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        if link(ui, "New device", bold(15.0)) {
+            acts.push(Action::NewDevice);
+        }
+    });
+}
+
+fn device_detail(ui: &mut egui::Ui, v: &mut View, w: f32, top: f32, acts: &mut Vec<Action>) {
+    let d = &mut v.dev;
+    let recording = d.recording.is_some();
+    // Name, then the device's buttons on the right.
+    if v.renaming {
+        let r = field(ui, "name", &mut d.name, w, false, "Device name", bold(30.0));
+        if v.focus_name {
+            r.request_focus();
+        }
+        if r.lost_focus() {
+            acts.push(Action::Rename(false));
+        }
+        typing_hint(ui);
+    } else {
+        ui.horizontal(|ui| {
+            let buttons = if recording {
+                0.0
+            } else {
+                118.0 + 80.0 + if d.can_delete { 82.0 } else { 0.0 }
+            };
+            ui.scope(|ui| {
+                ui.set_max_width(w - buttons - 90.0);
+                line(ui, rich(&d.name, bold(34.0), W));
+            });
+            if !d.live && link(ui, "Rename", bold(14.0)) {
+                acts.push(Action::Rename(true));
+            }
+            if !recording {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if record_button(ui, vec2(118.0, 36.0)) {
+                        acts.push(Action::Record);
+                    }
+                    let (s, act) = if d.live {
+                        ("Stop", Action::StopDevice(v.selected))
+                    } else {
+                        ("Start", Action::Start(v.selected))
+                    };
+                    if btn(ui, s, true, vec2(72.0, 36.0), 15.0) {
+                        acts.push(act);
+                    }
+                    if d.can_delete && btn(ui, "Delete", false, vec2(74.0, 36.0), 15.0) {
+                        acts.push(Action::Delete);
+                    }
+                });
+            }
+        });
+        ui.label(rich(&d.status, sans(14.5), W));
+    }
+    ui.add_space(6.0);
+    // The rest scrolls when the strip would be taller than the screen allows.
+    // The strip's header and margins take about 96 pt of `max_h`.
+    let used = ui.cursor().top() - top;
+    egui::ScrollArea::vertical()
+        .max_height((v.max_h - 96.0 - used).max(160.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(w - 12.0);
+            let w = w - 12.0;
+            for t in &d.warnings {
+                white_bar(ui, w, t, 15.5);
+            }
+            for e in &d.errors {
+                wrap(ui, rich(e, bold(14.0), W));
+            }
+            if let Some(file) = &d.recording {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, RED);
+                    ui.scope(|ui| {
+                        ui.set_max_width(w - 140.0);
+                        line(ui, rich(format!("Saving to {file}"), bold(14.5), W));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if link(ui, "Show in Finder", bold(14.0)) {
+                            acts.push(Action::Reveal(file.clone()));
+                        }
+                    });
+                });
+            }
+            ui.horizontal(|ui| {
+                for (label, on) in [
+                    ("Mute sources on speakers", &mut d.mute),
+                    ("All system audio", &mut d.system),
+                ] {
+                    ui.label(rich(label, sans(14.5), W));
+                    if d.live {
+                        ui.label(rich(if *on { "On" } else { "Off" }, bold(14.5), W));
+                    } else {
+                        switch(ui, on);
+                    }
+                    ui.add_space(24.0);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(rich("Record shortcut", sans(14.5), W));
+                ui.add_space(8.0);
+                if d.capturing {
+                    btn(ui, "Press a shortcut…", true, vec2(0.0, 28.0), 13.0);
+                    shortcut_keys(ui, acts);
+                } else {
+                    let s = if d.shortcut.is_empty() { "Set…" } else { &d.shortcut };
+                    if btn(ui, s, false, vec2(0.0, 28.0), 13.0) {
+                        acts.push(Action::Capture);
+                    }
+                    if !d.shortcut.is_empty() && link(ui, "Clear", sans(14.0)) {
+                        acts.push(Action::ClearShortcut);
+                    }
+                }
+            });
+            if d.capturing {
+                ui.label(rich(
+                    "Press keys with Cmd, Ctrl or Option. Esc cancels. Typing goes to recordr until then.",
+                    bold(13.0),
+                    W,
+                ));
+            }
+            ui.add_space(6.0);
+            ui.label(rich("In this device", bold(16.0), W));
+            let editable = !d.live;
+            for r in &d.mine {
+                let remove = editable.then(|| {
+                    let act = Action::Remove {
+                        key: r.key.clone(),
+                        input: r.input,
+                    };
+                    ("Remove", act)
+                });
+                source_row(ui, r, remove, acts);
+            }
+            if d.mine.is_empty() {
+                let s = if d.system {
+                    "All system audio."
+                } else {
+                    "No sources yet. Add one below."
+                };
+                ui.label(rich(s, sans(14.5), W));
+            }
+            if !editable {
+                ui.add_space(6.0);
+                let s = if recording {
+                    "To change sources, stop recording and then stop the device."
+                } else {
+                    "To change sources, stop the device."
+                };
+                ui.label(rich(s, sans(14.5), W));
+                return;
+            }
+            ui.add_space(10.0);
+            let q = v.filter.to_lowercase();
+            let keep = |r: &&Row| q.is_empty() || r.name.to_lowercase().contains(&q);
+            ui.horizontal(|ui| {
+                ui.label(rich("Available", bold(16.0), W));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if field(ui, "filter", &mut v.filter, 180.0, false, "Filter sources", sans(14.0))
+                        .has_focus()
+                    {
+                        ui.label(rich("Return or Esc gives the keyboard back", bold(12.0), W));
+                    }
+                });
+            });
+            if !d.system {
+                for r in d.apps.iter().filter(keep) {
+                    let add = Action::Add { key: r.key.clone(), input: false };
+                    source_row(ui, r, Some(("Add", add)), acts);
+                }
+                let bg: Vec<&Row> = d.background.iter().filter(keep).collect();
+                if !bg.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(rich(format!("Background processes ({})", bg.len()), sans(14.5), W));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let s = if v.show_background { "Hide" } else { "Show" };
+                            if link(ui, s, bold(14.0)) {
+                                acts.push(Action::Background(!v.show_background));
+                            }
+                        });
+                    });
+                    if v.show_background {
+                        for r in bg {
+                            let add = Action::Add { key: r.key.clone(), input: false };
+                            source_row(ui, r, Some(("Add", add)), acts);
+                        }
+                    }
+                }
+            }
+            ui.add_space(10.0);
+            ui.label(rich("Input devices", bold(16.0), W));
+            for r in d.inputs.iter().filter(keep) {
+                let add = Action::Add { key: r.key.clone(), input: true };
+                source_row(ui, r, Some(("Add", add)), acts);
+            }
+        });
+}
+
+/// While capturing a record shortcut: the first key pressed with Cmd, Ctrl or Option.
+fn shortcut_keys(ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    use egui::Key::*;
+    let key = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => Some((*key, *modifiers)),
+            _ => None,
+        })
+    });
+    match key {
+        Some((Escape, _)) => acts.push(Action::Shortcut(None)),
+        // Modifiers arrive as key presses too; wait for the real key.
+        Some((
+            ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft
+            | SuperRight,
+            _,
+        )) => {}
+        // Require a modifier, so a plain letter isn't stolen from every app.
+        Some((key, m)) if m.mac_cmd || m.ctrl || m.alt => {
+            acts.push(Action::Shortcut(Some(crate::gui::shortcut_name(key, m))));
+        }
+        _ => {}
+    }
+}
+
+fn settings_page(ui: &mut egui::Ui, v: &mut View, inner: f32, acts: &mut Vec<Action>) {
+    let col = (inner - 2.0 * GAP) / 2.0;
+    let s = &mut v.set;
+    let top = ui.cursor().top();
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(col);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            section(ui, "General");
+            ui.horizontal(|ui| {
+                label_w(ui, "Show in", 90.0);
+                let labels = ["Dock and menu bar", "Dock only", "Menu bar only"];
+                if let Some(i) = choices(ui, s.show_in, &labels) {
+                    s.show_in = i;
+                }
+            });
+            ui.horizontal(|ui| {
+                label_w(ui, "iPhone microphones", 150.0);
+                switch(ui, &mut s.continuity);
+                ui.label(rich("Show them as sources (Continuity)", sans(15.5), W));
+            });
+            ui.add_space(10.0);
+            section(ui, "Recordings");
+            let r = ui
+                .horizontal(|ui| {
+                    label_w(ui, "Folder", 90.0);
+                    let w = col - 90.0 - 170.0;
+                    let r = field(ui, "folder", &mut s.folder, w, false, "~/Music/recordr", sans(15.0));
+                    if btn(ui, "Choose…", false, vec2(0.0, 30.0), 14.0) {
+                        acts.push(Action::ChooseFolder);
+                    }
+                    if link(ui, "Show", bold(15.0)) {
+                        acts.push(Action::ShowFolder);
+                    }
+                    r
+                })
+                .inner;
+            if r.has_focus() {
+                hint_under(ui, 90.0);
+            }
+            ui.horizontal(|ui| {
+                label_w(ui, "Transcript", 90.0);
+                let langs = crate::gui::LANGS;
+                let current = langs.iter().position(|(id, _)| *id == s.lang).unwrap_or(0);
+                let names: Vec<&str> = langs.iter().map(|(_, n)| *n).collect();
+                if let Some(i) = choices(ui, current, &names) {
+                    s.lang = langs[i].0.to_string();
+                }
+            });
+            check(ui, &mut s.silence, "Ask to stop after 10 minutes of silence");
+            ui.add_space(10.0);
+            section(ui, "Permissions");
+            for (i, (name, status)) in crate::gui::PERM_NAMES.iter().zip(s.perms).enumerate() {
+                ui.horizontal(|ui| {
+                    label_w(ui, name, 160.0);
+                    let t = match status {
+                        Perm::Granted => "✓  Granted",
+                        Perm::Denied => "⚠  Missing",
+                        Perm::Unknown => "Not asked yet",
+                    };
+                    let f = if status == Perm::Unknown { sans(15.0) } else { bold(15.5) };
+                    ui.label(rich(t, f, W));
+                    if status == Perm::Denied {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if link(ui, "Open System Settings", bold(15.0)) {
+                                acts.push(Action::OpenPerm(i));
+                            }
+                        });
+                    }
+                });
+            }
+            note(ui, "macOS asks the first time each one is needed. Relaunch recordr after granting a permission.");
+            ui.add_space(10.0);
+            section(ui, "Command line");
+            if s.cli {
+                ui.label(rich("✓  Installed in /usr/local/bin/recordr", bold(15.0), W));
+            } else if btn(ui, "Install command line tool", false, vec2(0.0, 34.0), 15.0) {
+                acts.push(Action::InstallCli);
+            }
+            note(ui, "Links /usr/local/bin/recordr to this app, so recordr works in a terminal.");
+        });
+        let x = ui.cursor().left() + GAP - 8.0;
+        ui.add_space(2.0 * GAP - ui.spacing().item_spacing.x);
+        ui.vertical(|ui| {
+            ui.set_width(col);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let lw = 124.0;
+            let fw = col - lw - 8.0;
+            section(ui, "Speakr");
+            check(ui, &mut s.speakr, "Offer to upload each recording when it stops");
+            field_row(ui, "Server", "server", &mut s.server, lw, fw, "https://speakr.example.com");
+            secret_row(ui, "API token", "token", &mut s.token, lw, fw, Action::PasteToken, acts);
+            note(ui, "Create it in Speakr, Account Settings, API Tokens. The Recorder preset is enough. It's stored in your Keychain.");
+            ui.add_space(10.0);
+            section(ui, "Meeting notes (LLM)");
+            check(ui, &mut s.notes, "Show key ideas, tasks and a summary while recording");
+            field_row(ui, "Your name", "user", &mut s.user, lw, fw, "");
+            ui.horizontal(|ui| {
+                label_w(ui, "Provider", lw);
+                egui::ComboBox::from_id_salt("strip-provider")
+                    .width(fw - 16.0)
+                    .selected_text(rich(s.provider.name(), sans(15.0), W))
+                    .show_ui(ui, |ui| {
+                        for p in crate::llm::Provider::ALL {
+                            ui.selectable_value(&mut s.provider, p, rich(p.name(), sans(15.0), W));
+                        }
+                    });
+            });
+            field_row(ui, "Server", "llm-server", &mut s.llm_server, lw, fw, "https://…/v1");
+            field_row(ui, "Model", "model", &mut s.model, lw, fw, "");
+            if s.provider.needs_key() {
+                secret_row(ui, "API key", "key", &mut s.key, lw, fw, Action::PasteKey, acts);
+            }
+            let n = if s.provider == crate::llm::Provider::OllamaCloud {
+                "Create a key at ollama.com, Settings, Keys. It's stored in your Keychain. The transcript is sent to the provider every 20 seconds while you record."
+            } else {
+                "Any OpenAI-compatible chat API. The key is stored in your Keychain. The transcript is sent to the provider every 20 seconds while you record."
+            };
+            note(ui, n);
+        });
+        let bottom = ui.min_rect().bottom();
+        ui.painter().vline(x, top..=bottom, Stroke::new(1.0, Color32::from_gray(0x4A)));
+    });
+}
+
+/// A labelled field, and while it has the keyboard, the hint under it.
+fn field_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &str,
+    text: &mut String,
+    lw: f32,
+    fw: f32,
+    hint: &str,
+) {
+    let r = ui
+        .horizontal(|ui| {
+            label_w(ui, label, lw);
+            field(ui, id, text, fw, false, hint, sans(15.0))
+        })
+        .inner;
+    if r.has_focus() {
+        hint_under(ui, lw);
+    }
+}
+
+fn hint_under(ui: &mut egui::Ui, indent: f32) {
+    ui.horizontal(|ui| {
+        ui.add_space(indent + 8.0);
+        typing_hint(ui);
+    });
+}
+
+/// A secret: a password field and Paste, which reads the clipboard without taking the keyboard.
+#[allow(clippy::too_many_arguments)]
+fn secret_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &str,
+    text: &mut String,
+    lw: f32,
+    fw: f32,
+    paste: Action,
+    acts: &mut Vec<Action>,
+) {
+    let r = ui
+        .horizontal(|ui| {
+            label_w(ui, label, lw);
+            let r = field(ui, id, text, fw - 84.0, true, "", sans(15.0));
+            if btn(ui, "Paste", true, vec2(76.0, 30.0), 14.0) {
+                acts.push(paste);
+            }
+            r
+        })
+        .inner;
+    if r.has_focus() {
+        hint_under(ui, lw);
+    }
+}
+
 /// Hidden: only a red dot by the camera. Hovered: the time and how to come back, never notes.
 fn dot(ui: &mut egui::Ui, v: &View, hover: bool, width: f32, acts: &mut Vec<Action>) {
     let rect = egui::Rect::from_min_size(ui.max_rect().min, vec2(width, v.header));
@@ -1251,15 +2225,95 @@ fn dot(ui: &mut egui::Ui, v: &View, hover: bool, width: f32, acts: &mut Vec<Acti
     }
 }
 
+/// `RECORDR_FOCUS_TEST=1`: take the keyboard, type a key into the strip from inside the process
+/// (no Accessibility permission, the real keyboard untouched), give the keyboard back; print
+/// each step, then quit.
+pub fn focus_test(ui: &mut egui::Ui) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static FRAME: AtomicU32 = AtomicU32::new(0);
+    static GOT: AtomicBool = AtomicBool::new(false);
+    let n = FRAME.fetch_add(1, Relaxed);
+    ui.ctx().request_repaint();
+    let Some(w) = window() else { return };
+    let mtm = MainThreadMarker::new().unwrap();
+    let app = NSApplication::sharedApplication(mtm);
+    let front = || {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .and_then(|a| a.localizedName())
+            .map(|n| n.to_string())
+            .unwrap_or_default()
+    };
+    if ui.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(t) if t == "x"))
+    }) {
+        GOT.store(true, Relaxed);
+    }
+    match n {
+        60 => {
+            eprintln!(
+                "before: front={} active={} key={}",
+                front(),
+                app.isActive(),
+                w.isKeyWindow()
+            );
+            take_keyboard(&w);
+        }
+        90 => {
+            eprintln!(
+                "taken: front={} active={} key={}",
+                front(),
+                app.isActive(),
+                w.isKeyWindow()
+            );
+            let ev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                objc2_app_kit::NSEventType::KeyDown,
+                NSPoint::new(10.0, 10.0),
+                objc2_app_kit::NSEventModifierFlags::empty(),
+                0.0,
+                w.windowNumber(),
+                None,
+                &objc2_foundation::NSString::from_str("x"),
+                &objc2_foundation::NSString::from_str("x"),
+                false,
+                7,
+            );
+            if let Some(ev) = ev {
+                w.sendEvent(&ev);
+            }
+        }
+        120 => {
+            eprintln!("typed: egui got the key = {}", GOT.load(Relaxed));
+            give_back_keyboard(false);
+        }
+        150 => {
+            eprintln!(
+                "given back: front={} active={} key={}",
+                front(),
+                app.isActive(),
+                w.isKeyWindow()
+            );
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+}
+
 // ---- Demo: fake data, for screenshots and trying layouts without a meeting -----------------
 
 /// `RECORDR_DEMO=<state>`: replace the view with fake data in that state.
-/// States: idle, not-running, choose, recording, open, stopping, silence, upload, dot,
-/// dot-hover, notes-off, notes-off-open, external.
+/// States: idle, not-running, not-connected, long, choose, recording, open, stopping, silence,
+/// upload, dot, dot-hover, notes-off, notes-off-open, external, devices, devices-name,
+/// devices-recording, settings, settings-key.
 pub fn demo(name: &str, v: &mut View) {
     let s = |x: &str| x.to_string();
     v.device = s("Meeting");
-    v.sources = s("Zoom, Studio Mic");
+    v.sources = vec![s("Zoom"), s("Studio Mic")];
+    v.not_connected = vec![];
+    v.recording = false;
+    v.max_h = 700.0;
     v.shortcut = s("Shift+Cmd+R");
     v.not_running = vec![];
     v.elapsed = Duration::from_secs(32 * 60 + 10);
@@ -1331,27 +2385,34 @@ pub fn demo(name: &str, v: &mut View) {
         And someone has to buy the welding goggles,",
     );
     v.partial = s("about twenty pairs");
+    let row = |name: &str, sources: &str, status: &str, not_running: Vec<String>| DeviceRow {
+        name: s(name),
+        sources: s(sources),
+        not_running,
+        status: s(status),
+        live: false,
+        recording: false,
+    };
     v.devices = vec![
-        DeviceRow {
-            name: s("Meeting"),
-            sources: s("Zoom, Studio Mic"),
-            not_running: vec![],
-        },
-        DeviceRow {
-            name: s("Podcast"),
-            sources: s("Spotify, Studio Mic"),
-            not_running: vec![],
-        },
-        DeviceRow {
-            name: s("Stream"),
-            sources: s("Chrome, Discord, Studio Mic"),
-            not_running: vec![s("Discord")],
-        },
-        DeviceRow {
-            name: s("Everything"),
-            sources: s("All system audio"),
-            not_running: vec![],
-        },
+        row("Meeting", "Zoom, Studio Mic", "Stopped, 2 sources", vec![]),
+        row(
+            "Podcast",
+            "Spotify, Studio Mic",
+            "Stopped, 2 sources",
+            vec![],
+        ),
+        row(
+            "Stream",
+            "Chrome, Discord, Studio Mic",
+            "Stopped, 3 sources",
+            vec![s("Discord")],
+        ),
+        row(
+            "Everything",
+            "All system audio",
+            "Stopped, all audio",
+            vec![],
+        ),
     ];
     v.selected = 0;
     v.live = vec![
@@ -1368,7 +2429,68 @@ pub fn demo(name: &str, v: &mut View) {
             levels: Some([0.12, 0.12]),
         },
     ];
+    demo_pages(v);
     v.panel = match name {
+        "not-connected" => {
+            v.device = s("Customer interviews");
+            v.sources = vec![s("Discord"), s("Google Chrome"), s("Studio Mic")];
+            v.shortcut = s("Option+Cmd+R");
+            v.not_connected = vec![s("Studio Mic")];
+            Panel::Idle
+        }
+        "long" => {
+            v.device = s("Customer interviews");
+            v.sources = [
+                "Discord",
+                "Google Chrome",
+                "Microsoft Teams",
+                "Zoom",
+                "Slack",
+                "Spotify",
+                "Safari",
+                "Studio Mic",
+            ]
+            .map(s)
+            .to_vec();
+            v.shortcut = s("Option+Cmd+R");
+            Panel::Idle
+        }
+        "devices" => Panel::Page(Page::Devices),
+        "devices-name" => {
+            v.devices
+                .push(row("Loopback Audio 5", "", "Stopped, no sources", vec![]));
+            v.selected = 4;
+            v.renaming = true;
+            v.focus_name = true;
+            v.dev.name = s("Client calls");
+            v.dev.mine.clear();
+            v.dev.warnings.clear();
+            v.dev.shortcut.clear();
+            Panel::Page(Page::Devices)
+        }
+        "devices-recording" => {
+            v.recording = true;
+            v.devices[0].status = s("Recording 32:10");
+            (v.devices[0].recording, v.devices[0].live) = (true, true);
+            v.selected = 0;
+            v.dev.name = s("Meeting");
+            v.dev.status = s("Live. Select it as a microphone in any app.");
+            v.dev.live = true;
+            v.dev.recording = Some(s("~/Music/recordr/2026-12-23-10.00.04-Meeting.mp3"));
+            v.dev.warnings.clear();
+            v.dev.mine = vec![
+                demo_row("Zoom", Some([0.45, 0.33]), None),
+                demo_row("Studio Mic", Some([0.3, 0.3]), None),
+            ];
+            v.dev.mine[1].input = true;
+            v.dev.shortcut = s("Option+Cmd+R");
+            Panel::Page(Page::Devices)
+        }
+        "settings" => Panel::Page(Page::Settings),
+        "settings-key" => {
+            v.set.token = s("not-a-real-token");
+            Panel::Page(Page::Settings)
+        }
         "not-running" => {
             v.not_running = vec![s("Zoom")];
             Panel::Idle
@@ -1406,6 +2528,69 @@ pub fn demo(name: &str, v: &mut View) {
             Panel::Recording { open: false }
         }
         _ => Panel::Idle,
+    };
+}
+
+fn demo_row(name: &str, levels: Option<[f32; 2]>, note: Option<&str>) -> Row {
+    Row {
+        key: name.to_lowercase(),
+        input: false,
+        name: name.into(),
+        icon: None,
+        symbol: false,
+        levels,
+        note: note.map(Into::into),
+    }
+}
+
+/// Fake Devices (the "Stream" device selected) and Settings.
+fn demo_pages(v: &mut View) {
+    let s = |x: &str| x.to_string();
+    v.selected = 2;
+    let mut mic = demo_row("Studio Mic", Some([0.3, 0.3]), None);
+    mic.input = true;
+    let mut built_in = demo_row("Built-in Microphone", Some([0.06, 0.06]), None);
+    built_in.input = true;
+    let mut headset = demo_row("Wireless Headset", None, Some("No meter"));
+    headset.input = true;
+    v.dev = DevicePage {
+        name: s("Stream"),
+        status: s("Stopped. Start it and it shows up as a microphone in every app."),
+        shortcut: s("Option+Cmd+S"),
+        warnings: vec![s("Not running: Discord. Open it before you start.")],
+        mine: vec![
+            demo_row("Google Chrome", Some([0.52, 0.46]), None),
+            demo_row("Discord", None, Some("Not running")),
+            mic,
+        ],
+        apps: vec![
+            demo_row("Zoom", Some([0.38, 0.33]), None),
+            demo_row("Spotify", Some([0.23, 0.19]), None),
+            demo_row("Safari", Some([0.0, 0.0]), None),
+            demo_row("Slack", Some([0.0, 0.0]), None),
+        ],
+        background: (1..=9)
+            .map(|i| demo_row(&format!("Background process {i}"), None, None))
+            .collect(),
+        inputs: vec![built_in, headset],
+        can_delete: true,
+        ..Default::default()
+    };
+    v.set = SettingsPage {
+        folder: s("~/Music/recordr"),
+        lang: s("es-ES"),
+        silence: true,
+        perms: [Perm::Granted, Perm::Granted, Perm::Denied],
+        speakr: true,
+        server: s("https://speakr.example.com"),
+        token: s("not-a-real-token-1234"),
+        notes: true,
+        user: s("Alex"),
+        provider: crate::llm::Provider::OllamaCloud,
+        llm_server: s("https://ollama.com/v1"),
+        model: s("deepseek-v4-flash"),
+        key: s("not-a-real-key-5678"),
+        ..Default::default()
     };
 }
 

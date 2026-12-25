@@ -249,6 +249,8 @@ struct RunArgs {
     devices: Vec<String>,
     mute: bool,
     shortcut: String, // GUI only: global shortcut that toggles recording, e.g. "Cmd+Shift+R"
+    // GUI only: input uid → its name when it was added, to name it while it's unplugged.
+    input_names: std::collections::BTreeMap<String, String>,
 }
 
 fn parse_run(args: &[String]) -> Result<RunArgs, String> {
