@@ -90,11 +90,11 @@
   <span class="eyebrow">Quick guide</span>
   <h2>Five steps</h2>
   <ol class="steps">
-    <li><b>Create a device.</b> Click <b>+ New device</b> in the sidebar and give it a name.</li>
-    <li><b>Pick sources.</b> Click the app and input tiles you want, or check <b>All system audio</b>. Check <b>Mute sources on speakers</b> to stop hearing them. Selected apps that aren't running appear under <b>Closed apps</b> and are skipped; click one to remove it.</li>
-    <li><b>Start it.</b> Click <b>▶ Start</b>. The device shows up as an input in every app.</li>
+    <li><b>Create a device.</b> recordr lives in <b>the strip under the camera</b>, a black band at the top of the screen. Click <b>Devices</b> in it (or the menu bar icon, or recordr in the Dock), then <b>New device</b>, and type its name.</li>
+    <li><b>Pick sources.</b> Under <b>Available</b>, click <b>Add</b> next to the apps and microphones you want, or turn on <b>All system audio</b>. Each app is one row, its helper processes included. Turn on <b>Mute sources on speakers</b> to stop hearing them. An app that isn't open says <b>Not running</b>, and an unplugged microphone <b>Not connected</b>; they're skipped until they're back.</li>
+    <li><b>Start it.</b> Click <b>Start</b>. The device shows up as an input in every app. <b>Done</b> folds Devices back into the strip, and so does a click anywhere else.</li>
     <li><b>Use it.</b> In Zoom, OBS or your DAW, choose the device's name as the microphone.</li>
-    <li><b>Or record it.</b> Click <b>● Record</b> to save the device's audio as an MP3 in <code>~/Music/recordr</code>. You can change the folder in Settings, and give each device a <b>Record shortcut</b> that works from any app. While it records, the button shows how long it has been recording, and the menu bar icon turns into a red dot. Then follow the meeting in <b>the strip under the camera</b>: a black band at the top of the screen, above every app (full-screen calls too), that never takes the keyboard from your call. It shows the newest key idea, your newest task and the line being said now; move the mouse over it to see everything. With <b>Meeting notes</b> on in Settings, the key ideas, tasks and a summary come from an LLM of your choice; otherwise it shows the live transcript, which runs on your Mac (pick the language in Settings). <b>Stop</b> waits 5 seconds, still recording, in case you change your mind. <b>Hide</b> or <b>⌃⌥H</b> leaves only a red dot by the camera for screen sharing. If every recording stays silent for 10 minutes, the strip asks whether to stop (you can turn this off in Settings). When recordr isn't recording, the strip shows when it opens and goes away on a click elsewhere; <b>◉ Live room</b> in the sidebar brings it back.</li>
+    <li><b>Or record it.</b> Click <b>● Record</b> to save the device's audio as an MP3 in <code>~/Music/recordr</code>. You can change the folder in Settings, and give each device a <b>Record shortcut</b> that works from any app. While it records, the menu bar icon turns into a red dot. Then follow the meeting in the strip, which sits above every app (full-screen calls too) and takes the keyboard only while you type in one of its fields; Return or Esc gives it back to your call. It shows the newest key idea, your newest task and the line being said now; move the mouse over it to see everything. With <b>Meeting notes</b> on in Settings, the key ideas, tasks and a summary come from an LLM of your choice; otherwise it shows the live transcript, which runs on your Mac (pick the language in Settings). <b>Stop</b> waits 5 seconds, still recording, in case you change your mind. <b>Hide</b> or <b>⌃⌥H</b> leaves only a red dot by the camera for screen sharing. If every recording stays silent for 10 minutes, the strip asks whether to stop (you can turn this off in Settings). When recordr isn't recording, the strip shows when it opens and goes away on a click elsewhere; the menu bar icon, the Dock icon or <b>⌃⌥H</b> bring it back.</li>
   </ol>
   <p>The first time, macOS asks for <b>Audio Capture</b>, <b>Microphone</b> access (and <b>Speech Recognition</b> for the transcript, before macOS 26). If a device is silent, check System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording.</p>
 
@@ -103,14 +103,14 @@
   <p><a href="https://github.com/murtaza-nasir/speakr">Speakr</a> is a self-hosted app that transcribes and summarizes recordings. recordr can hand each recording to it as soon as it stops.</p>
   <ol class="steps">
     <li><b>Get a token.</b> In Speakr, go to Account Settings → API Tokens and create one. The <b>Recorder</b> preset is enough.</li>
-    <li><b>Connect.</b> In recordr, open <b>⚙ Settings → Speakr</b>, turn it on, and enter your server URL and the token. The token is kept in your Keychain.</li>
+    <li><b>Connect.</b> In the strip, open <b>Settings → Speakr</b>, turn it on, and enter your server URL and the token (<b>Paste</b> pastes it). The token is kept in your Keychain.</li>
     <li><b>Record.</b> When a recording stops, the strip asks whether to upload it. You can cancel an upload while it runs.</li>
   </ol>
   <p>Check <b>Delete the local file after a successful upload</b> to avoid keeping two copies; recordr remembers the choice. The file is deleted only when the upload succeeds. If you skip, cancel, or the upload fails, it stays in your recordings folder.</p>
 
   <span class="eyebrow">Command line</span>
   <h2>From the terminal</h2>
-  <p>First click <b>⚙ Settings → Install command line tool</b> in the app. Then:</p>
+  <p>First click <b>Settings → Install command line tool</b> in the strip. Then:</p>
   <pre><code>recordr list                                    <span class="c"># apps, devices and inputs</span>
 recordr run Podcast --app com.spotify.client    <span class="c"># Spotify → "Podcast" input</span>
 recordr run Call --app com.google.Chrome --device BuiltInMicrophoneDevice

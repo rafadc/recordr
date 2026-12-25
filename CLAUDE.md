@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-recordr is a Loopback-style virtual audio device app for macOS (14.2+), in Rust. It has a CLI and an egui window. There's no driver: it uses Core Audio process taps plus aggregate devices.
+recordr is a Loopback-style virtual audio device app for macOS (14.2+), in Rust. It has a CLI and an egui strip under the camera (no main window). There's no driver: it uses Core Audio process taps plus aggregate devices.
 
 All repo content (code, comments, docs, commit messages, PR descriptions) is in English, even when the conversation isn't.
 
@@ -30,7 +30,9 @@ A dev run that leaves the installed app's state alone (own state file, no Keycha
 RECORDR_STATE=/tmp/recordr-dev.ron cargo run
 RECORDR_STATE=/tmp/recordr-dev.ron RECORDR_DEMO=open cargo run      # states: see strip::demo
 RECORDR_STATE=/tmp/recordr-dev.ron RECORDR_DEMO=open RECORDR_SHOT=/tmp/open.png cargo run
+RECORDR_STATE=/tmp/recordr-dev.ron RECORDR_DEMO=idle RECORDR_FOCUS_TEST=1 cargo run   # keyboard take/give-back check, prints and exits
 ```
+With `RECORDR_STATE` set, global record shortcuts aren't registered either, so a dev run doesn't steal the installed app's hot keys. The focus test takes the screen's keyboard focus: don't run it while someone is typing.
 
 Build, install, and relaunch the real app (`cargo run` doesn't exercise these):
 ```sh
@@ -56,16 +58,16 @@ Regenerate the icon after editing `assets/icon.svg`: `assets/make-icon.sh` (writ
   - The `recordr.<name>` uid prefix marks our own devices. Stale ones from a crash are removed on create, and the GUI filters them out of the inputs.
 - **`src/record.rs`**: the Record button. An IOProc on the live aggregate mixes all its streams to stereo (a mono input goes to both sides) and sends them over an mpsc channel to a writer thread. The thread encodes a 128 kbps MP3 with LAME (`mp3lame-encoder`, LAME is built in, so there's no runtime dependency). Keep it MP3: Speakr's transcription backend rejected our WAVs (`unsupported_format`), both Float32 and 16-bit PCM.
   - The writer thread also tracks the last chunk above `SILENCE` (`Recorder::silent_for`). `App::check_silence` (in `logic`) notifies via `osascript` and asks to stop in the strip (unless the strip is hidden to its dot: then only the notification) once every recording has been silent for `SILENCE_LIMIT` (10 min).
-- **`src/transcribe.rs`** + **`swift/Transcriber.swift`**: the live transcript panel. The recorder's writer thread feeds each chunk (mono) to a `Transcriber`; results land in `Device::transcript` (`Arc<Mutex<Text>>`: `done` = final text, never rewritten, what analysis should read; `partial` = volatile), shown by `transcript_view` in `gui.rs`.
+- **`src/transcribe.rs`** + **`swift/Transcriber.swift`**: the live transcript panel. The recorder's writer thread feeds each chunk (mono) to a `Transcriber`; results land in `Device::transcript` (`Arc<Mutex<Text>>`: `done` = final text, never rewritten, what analysis should read; `partial` = volatile), shown in the strip.
   - macOS 26+: `SpeechAnalyzer` + `SpeechTranscriber`, Swift-only API, so `build.rs` compiles `swift/Transcriber.swift` into a static lib with a C ABI (`rt_start`/`rt_feed`/`rt_finish`, results through a callback; kind 3 = done, which releases the `Arc`). Keep `.fastResults`: without it Spanish gave no volatile text. No TCC permission needed; the language model downloads on first use. Locale from the `transcript_lang` setting (no auto-detect).
   - Older macOS: `Legacy` = `SFSpeechRecognizer` (needs `NSSpeechRecognitionUsageDescription` + the Speech Recognition permission); requests restart on final/error, at most every 2 s.
   - `cargo test transcribes_speech -- --ignored --nocapture` runs real `say` speech through it.
   - Building needs Xcode with the macOS 26 SDK (CI: `macos-26`).
-- **`src/llm.rs`**: the notes (`notes_view`). `Notes::tick`, called from `App::update_notes` in `logic` (so it runs hidden), sends the transcript's final text (`Text::done`) to an OpenAI-compatible `/chat/completions` (Ollama Cloud, local Ollama, OpenAI, custom). There are two `Note`s: `points` every 20 s (key ideas + tasks as JSON, parsed by `Points::parse`, which takes the outermost `{…}` and falls back to raw text in the UI) and the summary every 90 s, each only when the transcript grew. Each request runs the system `curl` on a thread. The key and the JSON body go in through a curl config on stdin (`-K -`), never argv. The key is stored in the Keychain under `recordr.llm` (`speakr::load_secret`/`save_secret`). `chat_roundtrip` tests against an in-process fake server.
+- **`src/llm.rs`**: the meeting notes, shown in the strip. `Notes::tick`, called from `App::update_notes` in `logic` (so it runs hidden), sends the transcript's final text (`Text::done`) to an OpenAI-compatible `/chat/completions` (Ollama Cloud, local Ollama, OpenAI, custom). There are two `Note`s: `points` every 20 s (key ideas + tasks as JSON, parsed by `Points::parse`, which takes the outermost `{…}` and falls back to raw text in the UI) and the summary every 90 s, each only when the transcript grew. Each request runs the system `curl` on a thread. The key and the JSON body go in through a curl config on stdin (`-K -`), never argv. The key is stored in the Keychain under `recordr.llm` (`speakr::load_secret`/`save_secret`). `chat_roundtrip` tests against an in-process fake server.
 - **`src/tray.rs`**: the menu bar icon (`NSStatusItem`) and the Dock activation policy (Regular vs Accessory).
-  - Left click shows/hides the app. Right or ctrl click attaches the menu just for that click (`setMenu` + `performClick`), then detaches it.
-  - The button and menu items target a `define_class!` object. egui runs no frames while the app is hidden, so **Open** unhides the app from Objective-C directly. **Quit** also shows the window, then sets a flag that `App::handle_window` turns into a normal close, so eframe saves state.
-  - With the icon shown, closing the window calls `NSApp.hide` instead of quitting. A Dock click then unhides the app for free.
+  - Left click (and **Open recordr**) sets a flag that `App::logic` turns into "open Devices in the strip". Right or ctrl click attaches the menu just for that click (`setMenu` + `performClick`), then detaches it.
+  - The button and menu items target a `define_class!` object; each sets a flag and wakes egui. **Quit** sets a flag that `App::handle_window` turns into a close of the root viewport, so eframe saves state.
+  - A Dock click activates the app; `logic` opens Devices on the rising edge of `NSApp.isActive` (`was_active`). Taking the keyboard also activates it, so that edge is skipped while the strip holds the keyboard.
 - **`src/speakr.rs`**: uploads a finished recording to Speakr (`POST /api/v1/recordings/upload`, `Authorization: Bearer`). It runs the system `curl`, with the token passed through stdin (`-K -`), and polls the child each frame from `App::logic`.
   - The token is stored with `security` under the Keychain service `recordr.speakr`.
   - Flow in `gui.rs`: `Device::stop_recording` pushes the path to `done`, then `collect_recordings` queues it and shows the strip, which walks through Upload? → Uploading… (Cancel) → result (`strip::Panel::Upload`).
@@ -74,20 +76,21 @@ Regenerate the icon after editing `assets/icon.svg`: `assets/make-icon.sh` (writ
   - For an app: a *private, unmuted* tap and a *private* aggregate. For an input: an IOProc directly on the device.
   - The audio thread writes peaks into `AtomicU32` f32 bits, and the GUI reads them with `levels()`.
   - It assumes Float32 samples.
-- **`src/gui.rs`**: the eframe/egui window.
-  - Device configs (`RunArgs`) persist through eframe storage in `~/Library/Application Support/recordr`. Storage keys: `devices`, `running`, `login_item_registered`, `show_continuity`, `silence_alert`, `dark`, `record_dir`, `transcript_lang`, `llm` (enabled, provider, server, model; key in the Keychain), `show_in`, `user_name`, `speakr` (server, enabled, delete-after; the API token is in the Keychain, never in storage). Colors are the site palette (`GRAPHITE`/`CORAL`/`TANGERINE`/`CINNABAR` in `gui.rs`, mirrored in `docs/index.html`).
+- **`src/gui.rs`**: the eframe app. The root viewport is a 1×1 transparent window, hidden once the strip exists (eframe draws only while some viewport is visible, so it can't start hidden). Its `transparent` flag matters: wgpu takes framebuffer alpha from the root, and without it the strip's rounded corners render black. winit's launch activation is off (`with_activate_ignoring_other_apps(false)` + `with_active(false)`), so launching never takes focus.
+  - Device configs (`RunArgs`) persist through eframe storage in `~/Library/Application Support/recordr`. Storage keys: `devices`, `running`, `login_item_registered`, `show_continuity`, `silence_alert`, `record_dir`, `transcript_lang`, `llm` (enabled, provider, server, model; key in the Keychain), `show_in`, `user_name`, `speakr` (server, enabled, delete-after; the API token is in the Keychain, never in storage).
   - `App::logic` runs every frame, even while the window is hidden (eframe skips `ui` then). Anything that must work hidden goes there: per-device record shortcuts (`Hotkeys`, via the `global-hotkey` crate = Carbon hot keys, no Accessibility permission) and the menu bar icon's state. The shortcut is stored in `RunArgs::shortcut` (GUI only).
   - On launch:
     - Devices that were running at quit restart.
     - The app registers itself as a login item once through `SMAppService`, only when running from a `.app`.
-  - Pages: a device's setup, or Settings (`settings_open`). The sidebar's **Live room** opens the strip (`src/strip.rs`).
-  - Sources render as icon tiles:
-    - App names and icons come from `NSRunningApplication`. For a helper process, the bundle id is trimmed to find its parent app.
-    - Input icons are SF Symbols picked by Core Audio transport type, then tinted.
-  - Meters run whenever the window isn't minimized or occluded, and the source lists refresh every 2 s. Keep the tile order stable; don't sort by "playing".
+  - Devices and Settings are pages of the strip (`strip::Page`): `App::device_page`/`settings_page` build them, `apply_page` writes edited fields back, `strip_action` handles the rest.
+  - Sources, one row per app: `group_bundle` maps a process to the longest bundle-id prefix that is a running *Regular* app (`regular_app`), so helpers (`com.foo.helper`, `…WebContent`) fold into it; processes with no such app are "Background processes". Adding an app saves the group bundle, and `Loopback`/`Meter::app` match by prefix, so helpers are still captured. Names and icons come from `NSRunningApplication`.
+  - Inputs: adding one saves its name in `RunArgs::input_names` (uid → name, GUI only), so an absent mic shows "Not connected: <name>" (older saves have no name: "USB microphone"). `loads_devices_saved_by_older_versions` guards the old format.
+  - The source lists refresh every 2 s while the strip shows; meters run only while Devices or Change device is open. Keep the row order stable; don't sort by "playing".
 - **`src/strip.rs`**: the strip under the camera, which replaced the Live room page. An egui *immediate* viewport (titled `strip::TITLE`, drawn from `App::ui` by `strip_ui`), with the window itself driven through AppKit, since winit can't:
-  - `configure`: level 25 (above the menu bar), on all Spaces incl. full-screen (`FullScreenAuxiliary`), `canHide = false` (survives `NSApp.hide`), transparent. Clicks don't activate recordr (private `_setPreventsActivation:`), and `never_key` replaces `canBecomeKeyWindow` on winit's `WinitWindow` class with one that says no for the strip's title only. Don't swap the window's class with `object_setClass`: that breaks KVO and crashes in `setOpaque`.
-  - eframe still runs the root `ui` while the main window is hidden as long as a child viewport is visible, so the strip keeps drawing. When the strip is ordered out and the main window is hidden, nothing draws; `App::tick_strip` (from `logic`) orders it back in natively, and drawing resumes.
+  - `configure`: level 25 (above the menu bar), on all Spaces incl. full-screen (`FullScreenAuxiliary`), `canHide = false` (survives `NSApp.hide`), transparent. Clicks don't activate recordr (private `_setPreventsActivation:`), and `never_key` replaces `canBecomeKeyWindow` on winit's `WinitWindow` class with one that says no for the strip's title only, unless `KEYS` is set.
+  - Keyboard: the strip takes it only while egui wants text input or a shortcut is being captured. `take_keyboard` remembers the frontmost app, sets `KEYS`, allows activation and makes the strip key; `give_back_keyboard` reactivates that app (or just deactivates recordr after a click outside, so the clicked app keeps focus). Return/Esc end the field; Esc restores the original text (`field` in `strip.rs`).
+  - Devices/Settings (`Strip::open`) grow the strip downwards. A click outside folds them (`open = false`) instead of closing; `page` is kept, so reopening returns there. Heights are capped to the screen (`View::max_h`); the Devices detail column scrolls. Columns use explicit rects (`new_child`): `horizontal` caps children at one row's height and squashes a `ScrollArea`. Don't swap the window's class with `object_setClass`: that breaks KVO and crashes in `setOpaque`.
+  - eframe still runs the root `ui` while the root viewport is hidden as long as a child viewport is visible, so the strip keeps drawing. When the strip is ordered out, nothing draws; `App::tick_strip` (from `logic`) orders it back in natively, and drawing resumes.
   - An inactive app gets no mouse-moved events, so hover and clicks outside are polled (`NSEvent::mouseLocation`, `pressedMouseButtons`) in `Strip::tick`. Placement: hung from the top of the screen the mouse is on (`spot_under_mouse`, notch from `safeAreaInsets`/`auxiliaryTop*Area`); the size is what the last frame drew.
   - `View` is plain data built by `App::strip_view`; `strip::show` draws it and returns `Action`s. `StopTimer` is the 5 s Stop. `llm::fresh` marks ideas/tasks not in the previous reply (`Note::prev`); `llm::is_mine` matches tasks to the `user_name` setting.
   - Fonts: one sans family, strip only (`install_fonts`): SF (`SFNS.ttf`, variable) at wght 400/700 via `FontTweak::coords`, else Helvetica.
@@ -96,7 +99,7 @@ Regenerate the icon after editing `assets/icon.svg`: `assets/make-icon.sh` (writ
 ## Gotchas
 
 - New hardware or privacy access needs its usage string in `Info.plist`, or macOS denies it silently.
-- Never open "remote" inputs for metering: Continuity (`ccwl`/`ccwd`, iPhone) or Bluetooth (`blue`/`blea`). Opening them wakes the iPhone or drops AirPods into call mode. See `is_remote` / `is_continuity` in `src/gui.rs`. Continuity inputs are hidden unless the "Show Continuity sources" setting is on.
+- Never open "remote" inputs for metering: Continuity (`ccwl`/`ccwd`, iPhone) or Bluetooth (`blue`/`blea`). Opening them wakes the iPhone or drops AirPods into call mode. See `is_remote` / `is_continuity` in `src/gui.rs`. Continuity inputs are hidden unless the "iPhone microphones" setting is on.
 - `--app` matches bundle-id prefixes, but only processes that have already opened audio. Apps launched later aren't picked up.
 - Mark deliberate shortcuts with `// ponytail:` comments that name the limit.
 
