@@ -7,7 +7,9 @@
 //! - hover is polled from the global mouse position: an inactive app gets no mouse-moved events.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -18,7 +20,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSColor, NSEvent, NSScreen, NSWindow, NSWindowCollectionBehavior,
+    NSApplication, NSApplicationActivationOptions, NSColor, NSEvent, NSRunningApplication,
+    NSScreen, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -36,8 +39,54 @@ pub fn window() -> Option<Retained<NSWindow>> {
         .find(|w| w.title().to_string() == TITLE)
 }
 
-/// winit's windows always say yes to becoming key. Make the strip say no, so clicking it never
-/// takes the keyboard from the app in front. (Swapping the window's class instead breaks KVO.)
+/// The strip may take the keyboard: only while one of its text fields or the shortcut capture
+/// is active (`take_keyboard` / `give_back_keyboard`).
+static KEYS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // The app that had the keyboard before the strip took it, to give it back.
+    static PREV: RefCell<Option<Retained<NSRunningApplication>>> = const { RefCell::new(None) };
+}
+
+/// Take the keyboard for a text field: recordr becomes the active app and the strip the key
+/// window. No Space switch: the strip is on every Space and recordr has no other window.
+pub fn take_keyboard(w: &NSWindow) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    KEYS.store(true, Relaxed);
+    let me = NSRunningApplication::currentApplication().processIdentifier();
+    let front = NSWorkspace::sharedWorkspace().frontmostApplication();
+    if let Some(f) = front.filter(|f| f.processIdentifier() != me) {
+        PREV.set(Some(f));
+    }
+    let _: () = unsafe { objc2::msg_send![w, _setPreventsActivation: false] };
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    w.makeKeyAndOrderFront(None);
+}
+
+/// Done typing (Return, Esc, a click elsewhere): hand the keyboard back to the app that had
+/// it, unless another app has taken it meanwhile (the user clicked it).
+pub fn give_back_keyboard() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    KEYS.store(false, Relaxed);
+    let prev = PREV.take();
+    if NSApplication::sharedApplication(mtm).isActive() {
+        match prev {
+            Some(p) => {
+                p.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+            None => NSApplication::sharedApplication(mtm).deactivate(),
+        }
+    }
+}
+
+/// winit's windows always say yes to becoming key. Make the strip say no unless a text field
+/// wants the keyboard, so clicking it never takes the keyboard from the app in front.
+/// (Swapping the window's class instead breaks KVO.)
 fn never_key() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -50,7 +99,7 @@ fn never_key() {
             ) -> Option<Imp>;
         }
         extern "C-unwind" fn can(this: &NSWindow, _: Sel) -> Bool {
-            Bool::new(this.title().to_string() != TITLE)
+            Bool::new(KEYS.load(Relaxed) || this.title().to_string() != TITLE)
         }
         let Some(cls) = AnyClass::get(c"WinitWindow") else {
             return;
@@ -67,7 +116,7 @@ fn never_key() {
 pub fn configure(w: &NSWindow) {
     never_key();
     // ponytail: private API (what NSPanel's non-activating style uses); an NSPanel host if it ever breaks.
-    let _: () = unsafe { objc2::msg_send![w, _setPreventsActivation: true] };
+    let _: () = unsafe { objc2::msg_send![w, _setPreventsActivation: !KEYS.load(Relaxed)] };
     if w.level() == 25 {
         return;
     }
@@ -1248,6 +1297,67 @@ fn dot(ui: &mut egui::Ui, v: &View, hover: bool, width: f32, acts: &mut Vec<Acti
         .clicked()
     {
         acts.push(Action::Show);
+    }
+}
+
+/// `RECORDR_FOCUS_TEST=1`: take the keyboard, type a key into the strip from inside the process
+/// (no Accessibility permission, the real keyboard untouched), give the keyboard back; print
+/// each step, then quit.
+pub fn focus_test(ui: &mut egui::Ui) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static FRAME: AtomicU32 = AtomicU32::new(0);
+    static GOT: AtomicBool = AtomicBool::new(false);
+    let n = FRAME.fetch_add(1, Relaxed);
+    ui.ctx().request_repaint();
+    let Some(w) = window() else { return };
+    let mtm = MainThreadMarker::new().unwrap();
+    let app = NSApplication::sharedApplication(mtm);
+    let front = || {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .and_then(|a| a.localizedName())
+            .map(|n| n.to_string())
+            .unwrap_or_default()
+    };
+    if ui.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(t) if t == "x"))
+    }) {
+        GOT.store(true, Relaxed);
+    }
+    match n {
+        60 => {
+            eprintln!("before: front={} active={} key={}", front(), app.isActive(), w.isKeyWindow());
+            take_keyboard(&w);
+        }
+        90 => {
+            eprintln!("taken: front={} active={} key={}", front(), app.isActive(), w.isKeyWindow());
+            let ev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                objc2_app_kit::NSEventType::KeyDown,
+                NSPoint::new(10.0, 10.0),
+                objc2_app_kit::NSEventModifierFlags::empty(),
+                0.0,
+                w.windowNumber(),
+                None,
+                &objc2_foundation::NSString::from_str("x"),
+                &objc2_foundation::NSString::from_str("x"),
+                false,
+                7,
+            );
+            if let Some(ev) = ev {
+                w.sendEvent(&ev);
+            }
+        }
+        120 => {
+            eprintln!("typed: egui got the key = {}", GOT.load(Relaxed));
+            give_back_keyboard();
+        }
+        150 => {
+            eprintln!("given back: front={} active={} key={}", front(), app.isActive(), w.isKeyWindow());
+            std::process::exit(0);
+        }
+        _ => {}
     }
 }
 

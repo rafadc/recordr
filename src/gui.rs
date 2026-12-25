@@ -368,7 +368,10 @@ pub fn run() -> Result<(), String> {
         app.strip.show(); // it shows when recordr opens, and goes on a click outside
         strip::install_fonts(&cc.egui_ctx);
         app.apply_show_in(&cc.egui_ctx);
-        app.hotkeys = Hotkeys::new(&cc.egui_ctx);
+        // Dev runs register no global shortcuts: they would take the installed app's.
+        if dev_state().is_none() {
+            app.hotkeys = Hotkeys::new(&cc.egui_ctx);
+        }
         app.speakr = cc
             .storage
             .and_then(|s| eframe::get_value(s, SPEAKR))
@@ -867,6 +870,9 @@ impl App {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| out = strip::show(ui, &view));
+                if std::env::var_os("RECORDR_FOCUS_TEST").is_some() {
+                    strip::focus_test(ui);
+                }
             },
         );
         let (acts, size) = out;
