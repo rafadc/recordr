@@ -162,11 +162,11 @@ impl Hotkeys {
 #[derive(Default)]
 struct App {
     devices: Vec<Device>,
-    selected: usize, // the device shown in Devices
-    apps: Vec<AppEntry>, // one per app (its helper processes included), by group bundle id
-    procs: Vec<String>,  // bundle ids of every audio process, for "is it running?"
+    selected: usize,       // the device shown in Devices
+    apps: Vec<AppEntry>,   // one per app (its helper processes included), by group bundle id
+    procs: Vec<String>,    // bundle ids of every audio process, for "is it running?"
     inputs: Vec<AppEntry>, // bundle = device uid
-    present: Vec<String>, // uids of every input, shown or not (Continuity may be hidden)
+    present: Vec<String>,  // uids of every input, shown or not (Continuity may be hidden)
     error: Option<String>,
     login_registered: bool,
     strip: Strip, // the strip under the camera: live notes while recording, Record when not
@@ -263,11 +263,18 @@ pub fn run() -> Result<(), String> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1.0, 1.0])
         .with_decorations(false)
-        .with_transparent(true);
+        .with_transparent(true)
+        .with_active(false);
     let opts = eframe::NativeOptions {
         viewport,
         // Dev runs: keep state in a file of your own and leave the Keychain alone.
         persistence_path: dev_state(),
+        // Starting recordr doesn't take the keyboard from the app in front: it has no window
+        // to type in (the strip takes it only for a text field).
+        event_loop_builder: Some(Box::new(|b| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            b.with_activate_ignoring_other_apps(false);
+        })),
         ..Default::default()
     };
     let creator: eframe::AppCreator = Box::new(|cc| {
@@ -450,7 +457,8 @@ impl App {
             }
         }
         self.icons.entry("symbol:mic".into()).or_insert_with(|| {
-            symbol_image("mic", 64).map(|img| ctx.load_texture("symbol:mic", img, Default::default()))
+            symbol_image("mic", 64)
+                .map(|img| ctx.load_texture("symbol:mic", img, Default::default()))
         });
         self.perms = PERMS.map(|(_, service, _)| tcc_status(service));
         self.last_refresh = Some(Instant::now());
@@ -659,7 +667,13 @@ impl App {
             .iter()
             .find(|a| saved.starts_with(&a.bundle) || a.bundle.starts_with(saved))
             .map(|a| a.bundle.clone())
-            .or_else(|| self.installed.get(saved).cloned().flatten().map(|(id, _, _)| id))
+            .or_else(|| {
+                self.installed
+                    .get(saved)
+                    .cloned()
+                    .flatten()
+                    .map(|(id, _, _)| id)
+            })
             .unwrap_or_else(|| saved.to_string())
     }
 
@@ -725,13 +739,23 @@ impl App {
             }
             seen.push(key.clone());
             let running = self.running(s);
-            match self.apps.iter().find(|a| a.bundle == key).filter(|_| running) {
+            match self
+                .apps
+                .iter()
+                .find(|a| a.bundle == key)
+                .filter(|_| running)
+            {
                 Some(a) => rows.push(self.row(a, false)),
                 None => rows.push(strip::Row {
                     key,
                     input: false,
                     name: self.app_name(s),
-                    icon: self.installed.get(s).cloned().flatten().map(|(_, _, t)| t.id()),
+                    icon: self
+                        .installed
+                        .get(s)
+                        .cloned()
+                        .flatten()
+                        .map(|(_, _, t)| t.id()),
                     symbol: false,
                     levels: None,
                     note: Some("Not running".into()),
@@ -745,10 +769,22 @@ impl App {
                     key: u.clone(),
                     input: true,
                     name: self.input_name(args, u),
-                    icon: self.icons.get("symbol:mic").cloned().flatten().map(|t| t.id()),
+                    icon: self
+                        .icons
+                        .get("symbol:mic")
+                        .cloned()
+                        .flatten()
+                        .map(|t| t.id()),
                     symbol: true,
                     levels: None,
-                    note: Some(if self.present.contains(u) { "Hidden" } else { "Not connected" }.into()),
+                    note: Some(
+                        if self.present.contains(u) {
+                            "Hidden"
+                        } else {
+                            "Not connected"
+                        }
+                        .into(),
+                    ),
                 }),
             }
         }
@@ -961,14 +997,22 @@ impl App {
         let mut warnings: Vec<String> = vec![];
         let closed = self.not_running(args);
         if !closed.is_empty() {
-            warnings.push(format!("Not running: {}. Open it before you start.", closed.join(", ")));
+            warnings.push(format!(
+                "Not running: {}. Open it before you start.",
+                closed.join(", ")
+            ));
         }
         let unplugged = self.not_connected(args);
         if !unplugged.is_empty() {
-            warnings.push(format!("Not connected: {}. Plug it in before you start.", unplugged.join(", ")));
+            warnings.push(format!(
+                "Not connected: {}. Plug it in before you start.",
+                unplugged.join(", ")
+            ));
         }
         if self.perms.contains(&Perm::Denied) {
-            warnings.push("recordr is missing permissions, so devices may be silent. See Settings.".into());
+            warnings.push(
+                "recordr is missing permissions, so devices may be silent. See Settings.".into(),
+            );
         }
         strip::DevicePage {
             name: args.name.clone(),
@@ -1240,7 +1284,11 @@ impl App {
                 }
             }
             A::Add { key, input } => {
-                let name = self.inputs.iter().find(|x| x.bundle == key).map(|x| x.name.clone());
+                let name = self
+                    .inputs
+                    .iter()
+                    .find(|x| x.bundle == key)
+                    .map(|x| x.name.clone());
                 let args = &mut self.devices[sel].args;
                 if input {
                     if let Some(n) = name {
@@ -1284,7 +1332,10 @@ impl App {
             A::ClearShortcut => self.devices[sel].args.shortcut.clear(),
             A::Background(on) => self.strip.show_background = on,
             A::Reveal(path) => {
-                let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+                let _ = std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(path)
+                    .spawn();
             }
             A::ShowFolder => {
                 let dir = record::file_path(&self.record_dir, "x");
@@ -1297,9 +1348,14 @@ impl App {
                 let chosen = self.chosen.clone();
                 std::thread::spawn(move || {
                     let out = std::process::Command::new("osascript")
-                        .args(["-e", "POSIX path of (choose folder with prompt \"Save recordings in\")"])
+                        .args([
+                            "-e",
+                            "POSIX path of (choose folder with prompt \"Save recordings in\")",
+                        ])
                         .output();
-                    if let Ok(o) = out && o.status.success() {
+                    if let Ok(o) = out
+                        && o.status.success()
+                    {
                         let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
                         *chosen.lock().unwrap() = Some(path);
                     }
@@ -1462,7 +1518,8 @@ impl eframe::App for App {
         self.strip_ui(ui);
         if !shot_mode() && !self.root_hidden && strip::window().is_some() {
             // The strip is up: hide the root window (eframe keeps drawing for the strip).
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.root_hidden = true;
         }
     }
@@ -1507,9 +1564,11 @@ fn register_login_item() -> bool {
 /// The running app with a Dock icon whose bundle id is exactly `bundle`.
 fn regular_app(bundle: &str) -> Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>> {
     use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
-    NSRunningApplication::runningApplicationsWithBundleIdentifier(&objc2_foundation::NSString::from_str(bundle))
-        .iter()
-        .find(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(
+        &objc2_foundation::NSString::from_str(bundle),
+    )
+    .iter()
+    .find(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
 }
 
 /// The app a process belongs to: the longest prefix of its bundle id (itself included) that
@@ -1532,12 +1591,29 @@ fn group_bundle(bundle: &str, mut is_app: impl FnMut(&str) -> bool) -> Option<&s
 
 #[test]
 fn groups_helpers_under_their_app() {
-    let apps = ["com.hnc.Discord", "com.google.Chrome", "com.google.Chrome.canary", "com.spotify.client"];
+    let apps = [
+        "com.hnc.Discord",
+        "com.google.Chrome",
+        "com.google.Chrome.canary",
+        "com.spotify.client",
+    ];
     let is_app = |b: &str| apps.contains(&b);
-    assert_eq!(group_bundle("com.hnc.Discord.helper.Renderer", is_app), Some("com.hnc.Discord"));
-    assert_eq!(group_bundle("com.google.Chrome.helper", is_app), Some("com.google.Chrome"));
-    assert_eq!(group_bundle("com.google.Chrome.canary.helper", is_app), Some("com.google.Chrome.canary"));
-    assert_eq!(group_bundle("com.spotify.client", is_app), Some("com.spotify.client"));
+    assert_eq!(
+        group_bundle("com.hnc.Discord.helper.Renderer", is_app),
+        Some("com.hnc.Discord")
+    );
+    assert_eq!(
+        group_bundle("com.google.Chrome.helper", is_app),
+        Some("com.google.Chrome")
+    );
+    assert_eq!(
+        group_bundle("com.google.Chrome.canary.helper", is_app),
+        Some("com.google.Chrome.canary")
+    );
+    assert_eq!(
+        group_bundle("com.spotify.client", is_app),
+        Some("com.spotify.client")
+    );
     assert_eq!(group_bundle("com.apple.WebKit.GPU", is_app), None);
     assert_eq!(group_bundle("coreaudiod", is_app), None);
 }
@@ -1587,7 +1663,11 @@ fn installed_app(bundle: &str) -> Option<(String, String, egui::ColorImage)> {
     let path = url.path()?;
     let name = url.lastPathComponent()?.to_string();
     let name = name.trim_end_matches(".app").to_string();
-    Some((id.to_string(), name, icon_image(&ws.iconForFile(&path), 64)?))
+    Some((
+        id.to_string(),
+        name,
+        icon_image(&ws.iconForFile(&path), 64)?,
+    ))
 }
 
 /// Rasterize the app's icon to px×px premultiplied RGBA.
