@@ -1,4 +1,6 @@
-//! Window UI: a list of virtual devices on the left, the selected one's sources on the right.
+//! The app's state and the strip's data: recordr has no window of its own besides the strip
+//! (`strip.rs`), where Devices and Settings open too. The root egui window exists only because
+//! eframe needs one; it's hidden as soon as the strip is up.
 // Device configs persist via eframe storage (~/Library/Application Support/recordr);
 // devices that were live at quit restart on launch, and the app registers itself as a login item.
 
@@ -9,7 +11,7 @@ use crate::{
     processes,
     record::{self, Recorder},
     speakr::{self, Upload},
-    strip::{self, Strip},
+    strip::{self, Page, Perm, Strip},
     transcribe::Transcript,
     tray::{self, Tray},
 };
@@ -160,18 +162,18 @@ impl Hotkeys {
 #[derive(Default)]
 struct App {
     devices: Vec<Device>,
-    selected: usize,
-    apps: Vec<AppEntry>,
+    selected: usize, // the device shown in Devices
+    apps: Vec<AppEntry>, // one per app (its helper processes included), by group bundle id
+    procs: Vec<String>,  // bundle ids of every audio process, for "is it running?"
     inputs: Vec<AppEntry>, // bundle = device uid
+    present: Vec<String>, // uids of every input, shown or not (Continuity may be hidden)
     error: Option<String>,
     login_registered: bool,
-    settings_open: bool,
     strip: Strip, // the strip under the camera: live notes while recording, Record when not
     user_name: String, // setting: whose tasks to highlight; defaults to the account's first name
     perms: [Perm; 3], // re-checked on every refresh
     show_continuity: bool, // setting: list iPhone (Continuity) mics as inputs
-    dark: bool,   // setting: Dark vs Bright theme
-    record_dir: String, // setting: where Record saves WAVs; `~` allowed
+    record_dir: String, // setting: where Record saves MP3s; `~` allowed
     transcript_lang: String, // setting: live transcript locale id; "" = system language
     show_in: ShowIn, // setting: Dock icon, menu bar icon, or both
     tray: Option<Tray>, // the menu bar icon, when shown
@@ -194,8 +196,12 @@ struct App {
     // Live level meters keyed by AppEntry::meter; None = failed, retried on the next refresh.
     meters: HashMap<String, Option<Meter>>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
-    installed: HashMap<String, Option<(String, egui::TextureHandle)>>, // closed apps: name + icon
+    // Saved apps that aren't running: the installed app's bundle id, name and icon.
+    installed: HashMap<String, Option<(String, String, egui::TextureHandle)>>,
     last_refresh: Option<Instant>,
+    root_hidden: bool, // the root window, hidden once the strip is up
+    was_active: bool,  // recordr was the active app at the last frame (a Dock click opens Devices)
+    chosen: std::sync::Arc<std::sync::Mutex<Option<String>>>, // folder from Choose…
 }
 
 struct AppEntry {
@@ -203,9 +209,8 @@ struct AppEntry {
     name: String,
     playing: bool,
     icon: Option<egui::TextureHandle>,
-    symbol: bool,               // monochrome SF Symbol: tint with the text color
-    meter: Option<String>,      // key into App::meters; None = not metered
-    note: Option<&'static str>, // small grey subtitle under the name
+    symbol: bool,          // monochrome SF Symbol: tint with the text color
+    meter: Option<String>, // key into App::meters; None = not metered
 }
 
 /// `m:ss`, or `h:mm:ss` from an hour on.
@@ -229,7 +234,6 @@ const RUNNING: &str = "running";
 const LOGIN: &str = "login_item_registered";
 const SHOW_CONTINUITY: &str = "show_continuity";
 const SILENCE_ALERT: &str = "silence_alert";
-const DARK: &str = "dark";
 const RECORD_DIR: &str = "record_dir";
 const TRANSCRIPT_LANG: &str = "transcript_lang";
 const LLM: &str = "llm";
@@ -253,49 +257,13 @@ enum ShowIn {
     MenuBar,
 }
 
-// Palette shared with the website (docs/index.html).
-const GRAPHITE: egui::Color32 = egui::Color32::from_rgb(0x33, 0x33, 0x33);
-const CORAL: egui::Color32 = egui::Color32::from_rgb(0xEE, 0x76, 0x72);
-const TANGERINE: egui::Color32 = egui::Color32::from_rgb(0xF7, 0xA2, 0x6F);
-const CINNABAR: egui::Color32 = egui::Color32::from_rgb(0xE9, 0x54, 0x50);
-
-/// Bright and Dark visuals in the site's palette; `ctx.set_theme` switches between them.
-fn install_theme(ctx: &egui::Context) {
-    for theme in [egui::Theme::Light, egui::Theme::Dark] {
-        let dark = theme == egui::Theme::Dark;
-        let mut v = theme.default_visuals();
-        let (bg, card, field) = if dark {
-            (
-                egui::Color32::from_rgb(0x26, 0x26, 0x26),
-                GRAPHITE,
-                egui::Color32::from_rgb(0x1C, 0x1C, 0x1C),
-            )
-        } else {
-            (
-                egui::Color32::from_rgb(0xFC, 0xFA, 0xF8),
-                egui::Color32::from_rgb(0xF4, 0xEC, 0xE6),
-                egui::Color32::WHITE,
-            )
-        };
-        v.panel_fill = bg;
-        v.window_fill = bg;
-        v.faint_bg_color = card;
-        v.extreme_bg_color = field;
-        v.selection.bg_fill = CORAL;
-        v.selection.stroke.color = egui::Color32::WHITE;
-        v.hyperlink_color = CINNABAR;
-        v.widgets.hovered.weak_bg_fill = TANGERINE.gamma_multiply(0.35);
-        v.widgets.hovered.bg_stroke.color = CORAL;
-        v.widgets.active.weak_bg_fill = TANGERINE;
-        ctx.set_visuals_of(theme, v);
-    }
-}
-
 pub fn run() -> Result<(), String> {
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 560.0]);
-    if shot_mode() {
-        viewport = viewport.with_decorations(false).with_transparent(true);
-    }
+    // The root window: eframe needs one, recordr shows none. Transparent, because the strip's
+    // framebuffer takes the root's setting (opaque gave the strip square black corners).
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1.0, 1.0])
+        .with_decorations(false)
+        .with_transparent(true);
     let opts = eframe::NativeOptions {
         viewport,
         // Dev runs: keep state in a file of your own and leave the Keychain alone.
@@ -339,10 +307,6 @@ pub fn run() -> Result<(), String> {
             .storage
             .and_then(|s| eframe::get_value(s, SILENCE_ALERT))
             .unwrap_or(true);
-        app.dark = cc
-            .storage
-            .and_then(|s| eframe::get_value(s, DARK))
-            .unwrap_or(cc.egui_ctx.system_theme() != Some(egui::Theme::Light));
         app.record_dir = cc
             .storage
             .and_then(|s| eframe::get_value(s, RECORD_DIR))
@@ -382,8 +346,7 @@ pub fn run() -> Result<(), String> {
             .storage
             .and_then(|s| eframe::get_value(s, LLM))
             .unwrap_or_default();
-        install_theme(&cc.egui_ctx);
-        cc.egui_ctx.set_theme(theme(app.dark));
+        app.was_active = true; // opening recordr isn't a Dock click
         if app.devices.is_empty() {
             app.add_device();
         }
@@ -395,39 +358,49 @@ pub fn run() -> Result<(), String> {
 
 impl App {
     fn refresh(&mut self, ctx: &egui::Context) {
-        let mut apps: Vec<AppEntry> = vec![];
-        for p in processes()
+        let procs: Vec<_> = processes()
             .into_iter()
             .filter(|p| !p.bundle.is_empty() && !p.bundle.starts_with("dev.recordr"))
-        {
-            if let Some(a) = apps.iter_mut().find(|a| a.bundle == p.bundle) {
+            .collect();
+        self.procs = procs.iter().map(|p| p.bundle.clone()).collect();
+        let mut is_app: HashMap<String, bool> = HashMap::new();
+        let mut apps: Vec<AppEntry> = vec![];
+        for p in procs {
+            // One row per app: helpers ("Discord Helper (Renderer)") go under their app, whose
+            // bundle id prefixes theirs. That id is what Add saves, so it captures them all.
+            let group = group_bundle(&p.bundle, |b| {
+                *is_app
+                    .entry(b.to_string())
+                    .or_insert_with(|| regular_app(b).is_some())
+            });
+            let (key, app) = match group {
+                Some(g) => (g.to_string(), regular_app(g)),
+                None => (p.bundle.clone(), running_app(p.pid, &p.bundle)),
+            };
+            if let Some(a) = apps.iter_mut().find(|a| a.bundle == key) {
                 a.playing |= p.playing;
                 continue;
             }
-            let (name, icon) = match running_app(p.pid, &p.bundle) {
-                Some((app, helper)) => {
-                    let name = app.localizedName().map(|n| n.to_string());
-                    let name = name.map(|n| if helper { format!("{n} (helper)") } else { n });
-                    let icon = self
-                        .icons
-                        .entry(p.bundle.clone())
-                        .or_insert_with(|| {
-                            app.icon()
-                                .and_then(|i| icon_image(&i, 64))
-                                .map(|img| ctx.load_texture(&p.bundle, img, Default::default()))
-                        })
-                        .clone();
-                    (name, icon)
-                }
-                None => (None, None),
+            let name = app
+                .as_ref()
+                .and_then(|a| a.localizedName())
+                .map(|n| n.to_string());
+            let icon = match &app {
+                Some(app) => self
+                    .icons
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        app.icon()
+                            .and_then(|i| icon_image(&i, 64))
+                            .map(|img| ctx.load_texture(&key, img, Default::default()))
+                    })
+                    .clone(),
+                None => None,
             };
-            let name = name.unwrap_or_else(|| p.bundle.clone());
-            let name_is_helper = name.ends_with(" (helper)");
             apps.push(AppEntry {
-                name,
-                meter: icon.is_some().then(|| format!("app:{}", p.bundle)),
-                note: name_is_helper.then_some("helper"),
-                bundle: p.bundle,
+                name: name.unwrap_or_else(|| key.clone()),
+                meter: icon.is_some().then(|| format!("app:{key}")),
+                bundle: key,
                 playing: p.playing,
                 icon,
                 symbol: false,
@@ -442,7 +415,9 @@ impl App {
             )
         });
         self.apps = apps;
-        self.inputs = input_devices()
+        let all = input_devices();
+        self.present = all.iter().map(|(uid, _, _)| uid.clone()).collect();
+        self.inputs = all
             .into_iter()
             .filter(|(uid, _, t)| {
                 !uid.starts_with("recordr.") && (self.show_continuity || !is_continuity(*t))
@@ -458,21 +433,25 @@ impl App {
                     .clone(),
                 // Opening these connects/reconfigures the remote end, so never meter them.
                 meter: (!is_remote(transport)).then(|| format!("in:{uid}")),
-                note: is_remote(transport).then_some("no meter"),
                 bundle: uid,
                 name,
                 playing: false,
                 symbol: true,
             })
             .collect();
-        // Selected apps that aren't running: look up their name and icon on disk, once.
+        // Saved apps that aren't running: look up their name and icon on disk, once.
         for b in self.devices.iter().flat_map(|d| &d.args.apps) {
             if !self.apps.iter().any(|a| a.bundle == *b) && !self.installed.contains_key(b) {
-                let found = installed_app(b)
-                    .map(|(name, img)| (name, ctx.load_texture(b, img, Default::default())));
+                let found = installed_app(b).map(|(id, name, img)| {
+                    let tex = ctx.load_texture(b, img, Default::default());
+                    (id, name, tex)
+                });
                 self.installed.insert(b.clone(), found);
             }
         }
+        self.icons.entry("symbol:mic".into()).or_insert_with(|| {
+            symbol_image("mic", 64).map(|img| ctx.load_texture("symbol:mic", img, Default::default()))
+        });
         self.perms = PERMS.map(|(_, service, _)| tcc_status(service));
         self.last_refresh = Some(Instant::now());
         // Drop meters for things that vanished, and failed ones so they get retried.
@@ -486,14 +465,12 @@ impl App {
             .retain(|k, m| m.is_some() && wanted.contains(&k));
     }
 
-    /// Meters run while the window is visible, focused or not. They keep taps and mics open
-    /// (macOS shows its recording indicators), so stop them when minimized or fully hidden.
-    fn update_meters(&mut self, ctx: &egui::Context) {
-        let hidden = ctx.input(|i| {
-            let v = i.viewport();
-            v.minimized.unwrap_or(false) || v.occluded.unwrap_or(false)
-        });
-        if hidden && !(self.strip.shown && self.strip.choosing) {
+    /// Sources are refreshed every 2 s while the strip is up (it names them and warns about
+    /// closed apps). Meters run only while the strip shows them (Devices, or Change device):
+    /// they keep taps and mics open, and macOS shows its recording indicators meanwhile.
+    fn tick_sources(&mut self, ctx: &egui::Context) {
+        let st = &self.strip;
+        if !st.shown {
             self.meters.clear();
             return;
         }
@@ -502,6 +479,11 @@ impl App {
             .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
         {
             self.refresh(ctx); // pick up apps that started or stopped playing
+        }
+        let st = &self.strip;
+        if !(st.choosing || (st.open && st.page == Page::Devices)) {
+            self.meters.clear();
+            return;
         }
         for a in self.apps.iter().chain(&self.inputs) {
             let Some(key) = &a.meter else { continue };
@@ -526,21 +508,27 @@ impl App {
         }
     }
 
-    /// Quit from the menu bar, and closing the window: with a menu bar icon it only hides the app.
+    /// Quit from the menu bar; the menu bar icon's recording dot.
     fn handle_window(&mut self, ctx: &egui::Context) {
-        use egui::ViewportCommand as Cmd;
         if tray::take_quit() {
             self.quitting = true;
-            ctx.send_viewport_cmd(Cmd::Close);
-        }
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
-            ctx.send_viewport_cmd(Cmd::CancelClose);
-            tray::hide();
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
         let recording = self.devices.iter().any(|d| d.rec.is_some());
         if let Some(t) = &mut self.tray {
             t.set_recording(recording);
         }
+    }
+
+    /// Open Devices or Settings in the strip, where it was left.
+    fn open_page(&mut self) {
+        if !self.strip.shown {
+            self.strip.show();
+        }
+        if !self.strip.open {
+            self.selected = self.strip_device();
+        }
+        (self.strip.open, self.strip.hidden, self.strip.choosing) = (true, false, false);
     }
 
     /// Move finished recordings into the upload queue (or drop them if Speakr is off),
@@ -640,6 +628,10 @@ impl App {
                 100
             };
             ctx.request_repaint_after(Duration::from_millis(every));
+        } else {
+            // ponytail: polls twice a second for a Dock click (see `logic`); an app delegate's
+            // applicationShouldHandleReopen if this ever shows up in Activity Monitor.
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 
@@ -660,52 +652,149 @@ impl App {
             .unwrap_or(self.selected)
     }
 
-    /// Selected apps that aren't running (Loopback::create skips them).
+    /// The row a saved bundle id belongs to: the running app it captures (an old saved helper
+    /// id goes under its app), else the installed app, else itself.
+    fn owner_key(&self, saved: &str) -> String {
+        self.apps
+            .iter()
+            .find(|a| saved.starts_with(&a.bundle) || a.bundle.starts_with(saved))
+            .map(|a| a.bundle.clone())
+            .or_else(|| self.installed.get(saved).cloned().flatten().map(|(id, _, _)| id))
+            .unwrap_or_else(|| saved.to_string())
+    }
+
+    /// Is any audio process captured by this saved id (Loopback matches by prefix)?
+    fn running(&self, saved: &str) -> bool {
+        self.procs.iter().any(|p| p.starts_with(saved))
+    }
+
+    /// A saved app's name, running or not.
+    fn app_name(&self, saved: &str) -> String {
+        let key = self.owner_key(saved);
+        if let Some(a) = self.apps.iter().find(|a| a.bundle == key) {
+            return a.name.clone();
+        }
+        match self.installed.get(saved) {
+            Some(Some((_, name, _))) => name.clone(),
+            _ => saved.rsplit('.').next().unwrap_or(saved).to_string(),
+        }
+    }
+
+    /// A saved input's name: live from Core Audio, else the one saved when it was added.
+    fn input_name(&self, args: &RunArgs, uid: &str) -> String {
+        self.inputs
+            .iter()
+            .find(|i| i.bundle == uid)
+            .map(|i| i.name.clone())
+            .or_else(|| args.input_names.get(uid).cloned())
+            .unwrap_or_else(|| "USB microphone".into())
+    }
+
+    /// Selected apps that aren't running (Loopback::create skips them), one name per app.
     fn not_running(&self, args: &RunArgs) -> Vec<String> {
         if args.system {
             return vec![];
         }
-        args.apps
+        let mut names: Vec<String> = vec![];
+        for b in args.apps.iter().filter(|b| !self.running(b)) {
+            let n = self.app_name(b);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        names
+    }
+
+    /// Saved inputs that aren't plugged in.
+    fn not_connected(&self, args: &RunArgs) -> Vec<String> {
+        args.devices
             .iter()
-            .filter(|b| !self.apps.iter().any(|a| a.bundle == **b))
-            .map(|b| match self.installed.get(b) {
-                Some(Some((name, _))) => name.clone(),
-                _ => b.rsplit('.').next().unwrap_or(b).to_string(),
-            })
+            .filter(|u| !self.present.contains(u))
+            .map(|u| self.input_name(args, u))
             .collect()
     }
 
-    /// "Zoom, Shure MV7": a device's apps and inputs by name.
-    fn sources(&self, args: &RunArgs) -> String {
-        let apps = args.apps.iter().map(|b| {
-            let running = self
-                .apps
-                .iter()
-                .find(|a| a.bundle == *b)
-                .map(|a| a.name.clone());
-            let installed = || match self.installed.get(b) {
-                Some(Some((name, _))) => name.clone(),
-                _ => b.rsplit('.').next().unwrap_or(b).to_string(),
-            };
-            running.unwrap_or_else(installed)
-        });
-        let inputs = args.devices.iter().map(|u| {
-            self.inputs
-                .iter()
-                .find(|i| i.bundle == *u)
-                .map_or_else(|| u.clone(), |i| i.name.clone())
-        });
-        let all: Vec<String> = if args.system {
+    /// A device's sources as rows: one per app, then its inputs.
+    fn source_rows(&self, args: &RunArgs) -> Vec<strip::Row> {
+        let mut rows = vec![];
+        let mut seen = vec![];
+        for s in args.apps.iter().filter(|_| !args.system) {
+            let key = self.owner_key(s);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            let running = self.running(s);
+            match self.apps.iter().find(|a| a.bundle == key).filter(|_| running) {
+                Some(a) => rows.push(self.row(a, false)),
+                None => rows.push(strip::Row {
+                    key,
+                    input: false,
+                    name: self.app_name(s),
+                    icon: self.installed.get(s).cloned().flatten().map(|(_, _, t)| t.id()),
+                    symbol: false,
+                    levels: None,
+                    note: Some("Not running".into()),
+                }),
+            }
+        }
+        for u in &args.devices {
+            match self.inputs.iter().find(|i| i.bundle == *u) {
+                Some(i) => rows.push(self.row(i, true)),
+                None => rows.push(strip::Row {
+                    key: u.clone(),
+                    input: true,
+                    name: self.input_name(args, u),
+                    icon: self.icons.get("symbol:mic").cloned().flatten().map(|t| t.id()),
+                    symbol: true,
+                    levels: None,
+                    note: Some(if self.present.contains(u) { "Hidden" } else { "Not connected" }.into()),
+                }),
+            }
+        }
+        rows
+    }
+
+    fn row(&self, a: &AppEntry, input: bool) -> strip::Row {
+        strip::Row {
+            key: a.bundle.clone(),
+            input,
+            name: a.name.clone(),
+            icon: a.icon.as_ref().map(|t| t.id()),
+            symbol: a.symbol,
+            levels: a
+                .meter
+                .as_ref()
+                .and_then(|k| self.meters.get(k)?.as_ref())
+                .map(Meter::levels),
+            note: (input && a.meter.is_none()).then(|| "No meter".into()),
+        }
+    }
+
+    /// "Zoom", "Shure MV7": a device's sources by name.
+    fn sources(&self, args: &RunArgs) -> Vec<String> {
+        let rows = self.source_rows(args).into_iter().map(|r| r.name);
+        if args.system {
             std::iter::once("All system audio".to_string())
-                .chain(inputs)
+                .chain(rows)
                 .collect()
         } else {
-            apps.chain(inputs).collect()
-        };
-        if all.is_empty() {
-            "No sources yet".into()
-        } else {
-            all.join(", ")
+            rows.collect()
+        }
+    }
+
+    /// "Stopped, 2 sources", "Live, all audio", "Recording 12:34".
+    fn status(&self, d: &Device) -> String {
+        if let Some(r) = &d.rec {
+            return format!("Recording {}", clock(r.elapsed()));
+        }
+        let state = if d.live.is_some() { "Live" } else { "Stopped" };
+        let n = self.source_rows(&d.args).len();
+        match (d.args.system, n) {
+            (true, _) => format!("{state}, all audio"),
+            (false, 0) => format!("{state}, no sources"),
+            (false, 1) => format!("{state}, 1 source"),
+            (false, n) => format!("{state}, {n} sources"),
         }
     }
 
@@ -727,6 +816,8 @@ impl App {
             Panel::Silence {
                 since: r.elapsed().saturating_sub(r.silent_for()),
             }
+        } else if st.open {
+            Panel::Page(st.page)
         } else if recording.is_some() {
             Panel::Recording { open: st.hover }
         } else if let Some(up) = &self.upload {
@@ -768,6 +859,7 @@ impl App {
         let whats: Vec<&str> = points.tasks.iter().map(|t| t.what.as_str()).collect();
         let new_tasks = llm::fresh(prev.tasks.iter().map(|t| t.what.as_str()), &whats);
         let spot = st.spot;
+        let (dev, set) = (self.device_page(), self.settings_page());
         let live = self
             .apps
             .iter()
@@ -796,6 +888,8 @@ impl App {
             sources: self.sources(&d.args),
             shortcut: d.args.shortcut.clone(),
             not_running: self.not_running(&d.args),
+            not_connected: self.not_connected(&d.args),
+            recording: recording.is_some(),
             elapsed,
             notes_on: self.llm.enabled,
             notes_error: d.notes.points.error.clone(),
@@ -829,13 +923,167 @@ impl App {
                 .iter()
                 .map(|d| strip::DeviceRow {
                     name: d.args.name.clone(),
-                    sources: self.sources(&d.args),
+                    sources: match self.sources(&d.args) {
+                        s if s.is_empty() => "No sources yet".into(),
+                        s => s.join(", "),
+                    },
                     not_running: self.not_running(&d.args),
+                    status: self.status(d),
+                    live: d.live.is_some(),
+                    recording: d.rec.is_some(),
                 })
                 .collect(),
-            selected: i,
+            selected: if st.open { self.selected } else { i },
             live,
             saves_to: self.record_dir.clone(),
+            max_h: spot.map_or(700.0, |s| s.frame.size.height as f32 - 200.0),
+            show_background: st.show_background,
+            filter: st.filter.clone(),
+            renaming: st.renaming,
+            focus_name: st.focus_name,
+            dev,
+            set,
+        }
+    }
+
+    /// The selected device, for Devices.
+    fn device_page(&self) -> strip::DevicePage {
+        let Some(d) = self.devices.get(self.selected) else {
+            return Default::default();
+        };
+        let args = &d.args;
+        let owned: Vec<String> = args.apps.iter().map(|s| self.owner_key(s)).collect();
+        let (apps, background): (Vec<&AppEntry>, Vec<&AppEntry>) = self
+            .apps
+            .iter()
+            .filter(|a| !owned.contains(&a.bundle))
+            .partition(|a| a.icon.is_some());
+        let mut warnings: Vec<String> = vec![];
+        let closed = self.not_running(args);
+        if !closed.is_empty() {
+            warnings.push(format!("Not running: {}. Open it before you start.", closed.join(", ")));
+        }
+        let unplugged = self.not_connected(args);
+        if !unplugged.is_empty() {
+            warnings.push(format!("Not connected: {}. Plug it in before you start.", unplugged.join(", ")));
+        }
+        if self.perms.contains(&Perm::Denied) {
+            warnings.push("recordr is missing permissions, so devices may be silent. See Settings.".into());
+        }
+        strip::DevicePage {
+            name: args.name.clone(),
+            status: if d.live.is_some() {
+                "Live. Select it as a microphone in any app.".into()
+            } else {
+                "Stopped. Start it and it shows up as a microphone in every app.".into()
+            },
+            live: d.live.is_some(),
+            recording: d.rec.as_ref().map(|r| r.path.display().to_string()),
+            mute: args.mute,
+            system: args.system,
+            shortcut: args.shortcut.clone(),
+            capturing: self.capturing == Some(self.selected),
+            warnings,
+            errors: [&self.error, &self.shortcut_error]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            mine: self.source_rows(args),
+            apps: apps.into_iter().map(|a| self.row(a, false)).collect(),
+            background: background.into_iter().map(|a| self.row(a, false)).collect(),
+            inputs: self
+                .inputs
+                .iter()
+                .filter(|i| !args.devices.contains(&i.bundle))
+                .map(|i| self.row(i, true))
+                .collect(),
+            can_delete: d.live.is_none() && self.devices.len() > 1,
+        }
+    }
+
+    fn settings_page(&self) -> strip::SettingsPage {
+        strip::SettingsPage {
+            show_in: self.show_in as usize,
+            continuity: self.show_continuity,
+            folder: self.record_dir.clone(),
+            lang: self.transcript_lang.clone(),
+            silence: self.silence_alert,
+            perms: self.perms,
+            cli: self.strip.open && self.strip.page == Page::Settings && cli_installed(),
+            speakr: self.speakr.enabled,
+            server: self.speakr.server.clone(),
+            token: self.speakr_token.clone(),
+            notes: self.llm.enabled,
+            user: self.user_name.clone(),
+            provider: self.llm.provider,
+            llm_server: self.llm.server.clone(),
+            model: self.llm.model.clone(),
+            key: self.llm_key.clone(),
+        }
+    }
+
+    /// Write back what was edited in the open page.
+    fn apply_page(&mut self, v: &strip::View, ctx: &egui::Context) {
+        let strip::Panel::Page(page) = v.panel else {
+            return;
+        };
+        self.strip.filter = v.filter.clone();
+        match page {
+            Page::Devices => {
+                let renaming = self.strip.renaming;
+                let Some(d) = self.devices.get_mut(self.selected) else {
+                    return;
+                };
+                if d.live.is_none() {
+                    (d.args.mute, d.args.system) = (v.dev.mute, v.dev.system);
+                    if renaming {
+                        d.args.name = v.dev.name.clone();
+                    }
+                }
+            }
+            Page::Settings => {
+                let s = &v.set;
+                let show_in = [ShowIn::Both, ShowIn::Dock, ShowIn::MenuBar][s.show_in.min(2)];
+                if show_in != self.show_in {
+                    self.show_in = show_in;
+                    self.apply_show_in(ctx);
+                }
+                if s.continuity != self.show_continuity {
+                    self.show_continuity = s.continuity;
+                    self.refresh(ctx);
+                }
+                self.record_dir = s.folder.clone();
+                self.transcript_lang = s.lang.clone();
+                self.silence_alert = s.silence;
+                self.speakr.enabled = s.speakr;
+                self.speakr.server = s.server.clone();
+                if s.token != self.speakr_token {
+                    (self.speakr_token, self.token_dirty) = (s.token.clone(), true);
+                }
+                self.llm.enabled = s.notes;
+                self.user_name = s.user.clone();
+                if s.provider != self.llm.provider {
+                    self.llm.provider = s.provider;
+                    let (server, model) = s.provider.defaults();
+                    (self.llm.server, self.llm.model) = (server.into(), model.into());
+                } else {
+                    (self.llm.server, self.llm.model) = (s.llm_server.clone(), s.model.clone());
+                }
+                if s.key != self.llm_key {
+                    (self.llm_key, self.llm_key_dirty) = (s.key.clone(), true);
+                }
+            }
+        }
+    }
+
+    /// Keychain writes for secrets typed in Settings, once the field lets go of the keyboard.
+    fn save_secrets(&mut self) {
+        if std::mem::take(&mut self.token_dirty) {
+            speakr::save_token(&self.speakr_token);
+        }
+        if std::mem::take(&mut self.llm_key_dirty) {
+            speakr::save_secret(llm::KEYCHAIN_SERVICE, &self.llm_key);
         }
     }
 
@@ -852,12 +1100,14 @@ impl App {
             let mut size = egui::Vec2::ZERO;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ui, |ui| size = strip::show(ui, &view).1);
+                .show(ui, |ui| size = strip::show(ui, &mut view).1);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             strip::maybe_screenshot(ctx);
             return;
         }
         let mut out = (vec![], egui::Vec2::ZERO);
+        let mut wants_keys = false;
+        let drop_focus = std::mem::take(&mut self.strip.drop_focus);
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("strip"),
             egui::ViewportBuilder::default()
@@ -867,9 +1117,13 @@ impl App {
                 .with_active(false)
                 .with_inner_size([800.0, 180.0]),
             |ui, _| {
+                if drop_focus {
+                    ui.ctx().memory_mut(|m| m.stop_text_input());
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ui, |ui| out = strip::show(ui, &view));
+                    .show(ui, |ui| out = strip::show(ui, &mut view));
+                wants_keys = ui.ctx().egui_wants_keyboard_input();
                 if std::env::var_os("RECORDR_FOCUS_TEST").is_some() {
                     strip::focus_test(ui);
                 }
@@ -877,9 +1131,27 @@ impl App {
         );
         let (acts, size) = out;
         self.strip.size = (size.x as f64, size.y as f64);
+        self.strip.focus_name = false;
+        if drop_focus {
+            self.capturing = None;
+        }
+        // The strip holds the keyboard only while a field (or the shortcut capture) is active.
+        let want = wants_keys || self.capturing.is_some();
+        if want != self.strip.keyboard {
+            self.strip.keyboard = want;
+            if want {
+                if let Some(w) = strip::window() {
+                    strip::take_keyboard(&w);
+                }
+            } else {
+                strip::give_back_keyboard(drop_focus);
+                self.save_secrets();
+            }
+        }
         if demo.is_some() {
             return; // fake data: clicks do nothing
         }
+        self.apply_page(&view, ctx);
         for a in acts {
             self.strip_action(a);
         }
@@ -888,17 +1160,23 @@ impl App {
     fn strip_action(&mut self, a: strip::Action) {
         use strip::Action as A;
         let i = self.strip_device();
+        let sel = self.selected.min(self.devices.len().saturating_sub(1));
         match a {
             A::Record => {
                 self.strip.choosing = false;
-                if let Err(e) =
-                    self.devices[i].toggle_record(&self.record_dir, &self.transcript_lang)
-                {
-                    self.error = Some(e);
-                    tray::show(); // the error is on the device page
-                    self.settings_open = false;
-                } else {
-                    self.strip.show();
+                let k = if self.strip.open { sel } else { i };
+                match self.devices[k].toggle_record(&self.record_dir, &self.transcript_lang) {
+                    Err(e) => {
+                        self.error = Some(e); // shown in Devices
+                        self.selected = k;
+                        self.strip.page = Page::Devices;
+                        self.open_page();
+                    }
+                    Ok(()) => {
+                        self.error = None;
+                        self.strip.open = false; // back to the strip, now recording
+                        self.strip.show();
+                    }
                 }
             }
             A::Stop => {
@@ -923,22 +1201,119 @@ impl App {
             A::Hide => self.strip.hidden = true,
             A::Show => self.strip.hidden = false,
             A::Close => (self.strip.shown, self.strip.choosing) = (false, false),
-            A::Devices => {
-                self.selected = i;
-                self.settings_open = false;
-                tray::show();
+            A::Devices => self.open_page(),
+            A::Settings | A::Page(Page::Settings) => {
+                self.strip.page = Page::Settings;
+                self.strip.renaming = false;
+                self.open_page();
             }
-            A::Settings => {
-                self.settings_open = true;
-                tray::show();
+            A::Page(Page::Devices) => {
+                self.strip.page = Page::Devices;
+                self.open_page();
             }
+            A::Done => (self.strip.open, self.strip.renaming) = (false, false),
             A::Choose(on) => self.strip.choosing = on,
-            A::Select(k) => self.selected = k,
+            A::Select(k) => {
+                self.selected = k;
+                self.strip.renaming = false;
+                self.error = None;
+            }
             A::NewDevice => {
                 self.add_device();
-                self.settings_open = false;
-                self.strip.choosing = false;
-                tray::show();
+                self.strip.page = Page::Devices;
+                self.open_page();
+                (self.strip.renaming, self.strip.focus_name) = (true, true);
+            }
+            A::Start(k) => {
+                self.error = self.devices.get_mut(k).and_then(|d| d.start().err());
+            }
+            A::StopDevice(k) => {
+                if let Some(d) = self.devices.get_mut(k) {
+                    d.stop_recording();
+                    d.live = None; // Drop removes the device
+                }
+            }
+            A::Delete => {
+                if self.devices.len() > 1 && self.devices[sel].live.is_none() {
+                    self.devices.remove(sel);
+                    self.selected = sel.saturating_sub(1);
+                }
+            }
+            A::Add { key, input } => {
+                let name = self.inputs.iter().find(|x| x.bundle == key).map(|x| x.name.clone());
+                let args = &mut self.devices[sel].args;
+                if input {
+                    if let Some(n) = name {
+                        args.input_names.insert(key.clone(), n);
+                    }
+                    args.devices.push(key);
+                } else {
+                    args.apps.push(key);
+                }
+            }
+            A::Remove { key, input } => {
+                if input {
+                    let args = &mut self.devices[sel].args;
+                    args.devices.retain(|u| *u != key);
+                    args.input_names.remove(&key);
+                } else {
+                    let keep: Vec<String> = self.devices[sel]
+                        .args
+                        .apps
+                        .iter()
+                        .filter(|s| self.owner_key(s) != key)
+                        .cloned()
+                        .collect();
+                    self.devices[sel].args.apps = keep;
+                }
+            }
+            A::Rename(on) => {
+                (self.strip.renaming, self.strip.focus_name) = (on, on);
+                let name = &mut self.devices[sel].args.name;
+                if !on && name.trim().is_empty() {
+                    *name = format!("Loopback Audio {}", sel + 1);
+                }
+            }
+            A::Capture => self.capturing = Some(sel),
+            A::Shortcut(s) => {
+                if let Some(s) = s {
+                    self.devices[sel].args.shortcut = s;
+                }
+                self.capturing = None;
+            }
+            A::ClearShortcut => self.devices[sel].args.shortcut.clear(),
+            A::Background(on) => self.strip.show_background = on,
+            A::Reveal(path) => {
+                let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+            }
+            A::ShowFolder => {
+                let dir = record::file_path(&self.record_dir, "x");
+                let dir = dir.parent().unwrap_or(&dir);
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::process::Command::new("open").arg(dir).spawn();
+            }
+            A::ChooseFolder => {
+                // osascript shows the folder picker as its own app: recordr never takes the keyboard.
+                let chosen = self.chosen.clone();
+                std::thread::spawn(move || {
+                    let out = std::process::Command::new("osascript")
+                        .args(["-e", "POSIX path of (choose folder with prompt \"Save recordings in\")"])
+                        .output();
+                    if let Ok(o) = out && o.status.success() {
+                        let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        *chosen.lock().unwrap() = Some(path);
+                    }
+                });
+            }
+            A::OpenPerm(k) => open_settings(PERMS[k.min(2)].2),
+            A::InstallCli => install_cli(),
+            A::PasteToken => {
+                self.speakr_token = clipboard();
+                speakr::save_token(&self.speakr_token);
+            }
+            A::PasteKey => {
+                self.llm_key = clipboard();
+                speakr::save_secret(llm::KEYCHAIN_SERVICE, &self.llm_key);
             }
             A::DeleteAfter(on) => self.speakr.delete_after = on,
             A::Upload | A::SkipUpload => {
@@ -1032,6 +1407,25 @@ impl eframe::App for App {
                 }
             }
         }
+        if tray::take_open() {
+            // The menu bar icon: open Devices, or fold it if it's open.
+            if self.strip.shown && self.strip.open {
+                self.strip.open = false;
+            } else {
+                self.open_page();
+            }
+        }
+        // A Dock click (or Cmd-Tab) activates recordr, which has no window: open Devices.
+        let mtm = objc2::MainThreadMarker::new().expect("main thread");
+        let active = objc2_app_kit::NSApplication::sharedApplication(mtm).isActive();
+        if active && !self.was_active && !self.strip.keyboard {
+            self.open_page();
+        }
+        self.was_active = active;
+        if let Some(dir) = self.chosen.lock().unwrap().take() {
+            self.record_dir = dir.trim_end_matches('/').to_string();
+        }
+        self.tick_sources(ctx);
         let now = Instant::now();
         let due = self.strip.stop.due(now);
         self.stop_files(&due);
@@ -1050,7 +1444,6 @@ impl eframe::App for App {
         eframe::set_value(storage, LOGIN, &self.login_registered);
         eframe::set_value(storage, SHOW_CONTINUITY, &self.show_continuity);
         eframe::set_value(storage, SILENCE_ALERT, &self.silence_alert);
-        eframe::set_value(storage, DARK, &self.dark);
         eframe::set_value(storage, RECORD_DIR, &self.record_dir);
         eframe::set_value(storage, TRANSCRIPT_LANG, &self.transcript_lang);
         eframe::set_value(storage, SPEAKR, &self.speakr);
@@ -1067,435 +1460,16 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.strip_ui(ui);
-        if shot_mode() {
-            return;
+        if !shot_mode() && !self.root_hidden && strip::window().is_some() {
+            // The strip is up: hide the root window (eframe keeps drawing for the strip).
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.root_hidden = true;
         }
-        self.update_meters(&ui.ctx().clone());
-        egui::Panel::left("devices")
-            .resizable(false)
-            .exact_size(180.0)
-            .show(ui, |ui| {
-                if ui
-                    .selectable_label(false, "◉ Live room")
-                    .on_hover_text("Opens the strip under the camera.")
-                    .clicked()
-                {
-                    self.strip.show();
-                    self.strip.hidden = false;
-                }
-                ui.separator();
-                ui.heading("Devices");
-                for (i, d) in self.devices.iter().enumerate() {
-                    let dot = if d.live.is_some() { "● " } else { "○ " };
-                    let current = i == self.selected && !self.settings_open;
-                    if ui
-                        .selectable_label(current, format!("{dot}{}", d.args.name))
-                        .clicked()
-                    {
-                        self.selected = i;
-                        self.settings_open = false;
-                    }
-                }
-                ui.separator();
-                if ui.button("+ New device").clicked() {
-                    self.add_device();
-                    self.settings_open = false;
-                }
-                let missing = self.perms.contains(&Perm::Denied);
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    let label = if missing {
-                        "⚠ Settings"
-                    } else {
-                        "⚙ Settings"
-                    };
-                    if ui.selectable_label(self.settings_open, label).clicked() {
-                        self.settings_open = true;
-                    }
-                });
-            });
-
-        if self.settings_open {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.heading("Settings");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Appearance");
-                    let a = ui.selectable_value(&mut self.dark, false, "☀ Bright");
-                    let b = ui.selectable_value(&mut self.dark, true, "☾ Dark");
-                    if a.changed() || b.changed() {
-                        ui.ctx().set_theme(theme(self.dark));
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Show in");
-                    let before = self.show_in;
-                    ui.selectable_value(&mut self.show_in, ShowIn::Both, "Dock and menu bar");
-                    ui.selectable_value(&mut self.show_in, ShowIn::Dock, "Dock only");
-                    ui.selectable_value(&mut self.show_in, ShowIn::MenuBar, "Menu bar only");
-                    if self.show_in != before {
-                        self.apply_show_in(&ui.ctx().clone());
-                    }
-                });
-                ui.add_space(16.0);
-                ui.strong("Recordings");
-                ui.horizontal(|ui| {
-                    ui.label("Folder");
-                    ui.text_edit_singleline(&mut self.record_dir);
-                    if ui.link("Show in Finder").clicked() {
-                        let dir = record::file_path(&self.record_dir, "x");
-                        let dir = dir.parent().unwrap_or(&dir);
-                        let _ = std::fs::create_dir_all(dir);
-                        let _ = std::process::Command::new("open").arg(dir).spawn();
-                    }
-                });
-                ui.checkbox(
-                    &mut self.silence_alert,
-                    "Ask to stop after 10 minutes of silence",
-                )
-                .on_hover_text("Low background noise (below about -40 dB) counts as silence.");
-                ui.horizontal(|ui| {
-                    ui.label("Transcript language");
-                    lang_picker(ui, &mut self.transcript_lang);
-                })
-                .response
-                .on_hover_text("Used from the next recording. The first time, macOS downloads the language's speech model.");
-                ui.add_space(16.0);
-                ui.strong("Speakr");
-                ui.checkbox(
-                    &mut self.speakr.enabled,
-                    "Offer to upload each recording to Speakr when it stops",
-                );
-                ui.add_enabled_ui(self.speakr.enabled, |ui| {
-                    egui::Grid::new("speakr").num_columns(2).show(ui, |ui| {
-                        ui.label("Server");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.speakr.server)
-                                .hint_text("https://speakr.example.com"),
-                        );
-                        ui.end_row();
-                        ui.label("API token");
-                        let r = ui
-                            .add(egui::TextEdit::singleline(&mut self.speakr_token).password(true));
-                        self.token_dirty |= r.changed();
-                        if r.lost_focus() && std::mem::take(&mut self.token_dirty) {
-                            speakr::save_token(&self.speakr_token);
-                        }
-                        ui.end_row();
-                    });
-                    ui.weak(
-                        "Create a token in Speakr → Account Settings → API Tokens \
-                         (the Recorder preset is enough). It's stored in your Keychain.",
-                    );
-                });
-                ui.add_space(16.0);
-                ui.strong("Meeting notes (LLM)");
-                ui.checkbox(
-                    &mut self.llm.enabled,
-                    "Show topics, tasks and a summary while recording",
-                );
-                ui.add_enabled_ui(self.llm.enabled, |ui| {
-                    egui::Grid::new("llm").num_columns(2).show(ui, |ui| {
-                        ui.label("Your name");
-                        ui.text_edit_singleline(&mut self.user_name)
-                            .on_hover_text("Tasks given to this name are highlighted in the strip.");
-                        ui.end_row();
-                        ui.label("Provider");
-                        let before = self.llm.provider;
-                        egui::ComboBox::from_id_salt("provider")
-                            .selected_text(self.llm.provider.name())
-                            .show_ui(ui, |ui| {
-                                for p in llm::Provider::ALL {
-                                    ui.selectable_value(&mut self.llm.provider, p, p.name());
-                                }
-                            });
-                        if self.llm.provider != before {
-                            let (server, model) = self.llm.provider.defaults();
-                            (self.llm.server, self.llm.model) = (server.into(), model.into());
-                        }
-                        ui.end_row();
-                        ui.label("Server");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.llm.server)
-                                .hint_text("https://…/v1"),
-                        );
-                        ui.end_row();
-                        ui.label("Model");
-                        ui.text_edit_singleline(&mut self.llm.model);
-                        ui.end_row();
-                        if self.llm.provider.needs_key() {
-                            ui.label("API key");
-                            let r =
-                                ui.add(egui::TextEdit::singleline(&mut self.llm_key).password(true));
-                            self.llm_key_dirty |= r.changed();
-                            if r.lost_focus() && std::mem::take(&mut self.llm_key_dirty) {
-                                speakr::save_secret(llm::KEYCHAIN_SERVICE, &self.llm_key);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    ui.weak(if self.llm.provider == llm::Provider::OllamaCloud {
-                        "Create a key at ollama.com → Settings → Keys. It's stored in your Keychain. \
-                         The transcript is sent to the provider every 20 seconds while you record."
-                    } else {
-                        "Any OpenAI-compatible chat API. The key is stored in your Keychain. \
-                         The transcript is sent to the provider every 20 seconds while you record."
-                    });
-                });
-                ui.add_space(16.0);
-                ui.strong("Command line");
-                ui.horizontal(|ui| {
-                    if cli_installed() {
-                        ui.colored_label(TANGERINE, format!("✔ {CLI_LINK}"));
-                    } else if ui.button("Install command line tool").clicked() {
-                        install_cli();
-                    }
-                })
-                .response
-                .on_hover_text(format!(
-                    "Links {CLI_LINK} to this app, so `recordr` works in a terminal."
-                ));
-                ui.add_space(16.0);
-                ui.strong("Permissions");
-                for ((name, _, pane), status) in PERMS.iter().zip(self.perms) {
-                    ui.horizontal(|ui| {
-                        ui.label(*name);
-                        match status {
-                            Perm::Granted => ui.colored_label(TANGERINE, "✔ Granted"),
-                            Perm::Unknown => {
-                                ui.weak("Not asked yet: macOS asks when it's first needed")
-                            }
-                            Perm::Denied => {
-                                ui.colored_label(CINNABAR, "✖ Missing");
-                                if ui.link("Open System Settings").clicked() {
-                                    open_settings(pane);
-                                }
-                                ui.weak("then relaunch recordr")
-                            }
-                        };
-                    });
-                }
-                ui.add_space(16.0);
-                let changed = ui
-                    .checkbox(&mut self.show_continuity, "Show Continuity sources")
-                    .on_hover_text("List iPhone microphones (Continuity) as inputs.")
-                    .changed();
-                if changed {
-                    self.refresh(&ui.ctx().clone());
-                }
-            });
-            return;
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            let (mut delete, mut refresh) = (false, false);
-            let many = self.devices.len() > 1;
-            let sel = self.selected;
-            let (apps, inputs, error, meters, installed, record_dir, capturing, shortcut_error) = (
-                &self.apps,
-                &self.inputs,
-                &mut self.error,
-                &self.meters,
-                &self.installed,
-                &self.record_dir,
-                &mut self.capturing,
-                &self.shortcut_error,
-            );
-            let transcript_lang = &self.transcript_lang;
-            let Some(d) = self.devices.get_mut(self.selected) else {
-                return;
-            };
-            let live = d.live.is_some();
-
-            if self.perms.contains(&Perm::Denied) {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        CINNABAR,
-                        "⚠ recordr is missing permissions, so devices may be silent.",
-                    );
-                    if ui.link("Fix in Settings").clicked() {
-                        self.settings_open = true;
-                    }
-                });
-                ui.separator();
-            }
-
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !live,
-                    egui::TextEdit::singleline(&mut d.args.name).desired_width(220.0),
-                );
-                let label = if live { "■ Stop" } else { "▶ Start" };
-                let fill = if live { CINNABAR } else { CORAL };
-                let button =
-                    egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
-                        .fill(fill);
-                if ui.add(button).clicked() {
-                    *error = None;
-                    if live {
-                        d.stop_recording();
-                        d.live = None; // Drop removes the device
-                    } else if let Err(e) = d.start() {
-                        *error = Some(e);
-                    }
-                }
-                record_button(ui, d, record_dir, transcript_lang, error);
-                // Closed apps are skipped by Loopback::create; say so.
-                let closed: Vec<String> = d
-                    .args
-                    .apps
-                    .iter()
-                    .filter(|b| !d.args.system && !apps.iter().any(|a| a.bundle == **b))
-                    .map(|b| match installed.get(b) {
-                        Some(Some((name, _))) => name.clone(),
-                        _ => b.clone(),
-                    })
-                    .collect();
-                if !closed.is_empty() {
-                    ui.colored_label(TANGERINE, format!("⚠ Not running: {}", closed.join(", ")))
-                        .on_hover_text(
-                            "These apps won't be captured until they're open and play sound.",
-                        );
-                }
-                if !live && many && ui.button("Delete").clicked() {
-                    delete = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Record shortcut");
-                if *capturing == Some(sel) {
-                    ui.colored_label(CORAL, "Press a shortcut… (Esc cancels)");
-                    let key = ui.input(|i| {
-                        i.events.iter().find_map(|e| match e {
-                            egui::Event::Key {
-                                key,
-                                pressed: true,
-                                modifiers,
-                                ..
-                            } => Some((*key, *modifiers)),
-                            _ => None,
-                        })
-                    });
-                    use egui::Key::*;
-                    match key {
-                        Some((Escape, _)) => *capturing = None,
-                        // Modifiers arrive as key presses too; wait for the real key.
-                        Some((
-                            ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft
-                            | AltRight | SuperLeft | SuperRight,
-                            _,
-                        )) => {}
-                        // Require a modifier, so a plain letter isn't stolen from every app.
-                        Some((key, m)) if m.mac_cmd || m.ctrl || m.alt => {
-                            d.args.shortcut = shortcut_name(key, m);
-                            *capturing = None;
-                        }
-                        _ => {}
-                    }
-                } else {
-                    let text = if d.args.shortcut.is_empty() {
-                        "Set…"
-                    } else {
-                        &d.args.shortcut
-                    };
-                    if ui
-                        .button(text)
-                        .on_hover_text("Toggles recording from any app.")
-                        .clicked()
-                    {
-                        *capturing = Some(sel);
-                    }
-                    if !d.args.shortcut.is_empty() && ui.small_button("Clear").clicked() {
-                        d.args.shortcut.clear();
-                    }
-                }
-            });
-            for e in [&*error, shortcut_error].into_iter().flatten() {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
-            if live {
-                ui.label("Live — select it as an input in any app. Stop to edit.");
-            }
-            if let Some(r) = &d.rec {
-                ui.horizontal(|ui| {
-                    ui.colored_label(CINNABAR, format!("● Recording to {}", r.path.display()));
-                    if ui.link("Show in Finder").clicked() {
-                        let _ = std::process::Command::new("open")
-                            .arg("-R")
-                            .arg(&r.path)
-                            .spawn();
-                    }
-                });
-            }
-            ui.separator();
-
-            // Sources can't change on a live tap; stop first.
-            ui.add_enabled_ui(!live, |ui| {
-                ui.checkbox(&mut d.args.mute, "Mute sources on speakers");
-                ui.checkbox(&mut d.args.system, "All system audio");
-                ui.horizontal(|ui| {
-                    ui.strong("Apps");
-                    if ui.small_button("↻ Refresh").clicked() {
-                        refresh = true;
-                    }
-                });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_enabled_ui(!d.args.system, |ui| {
-                        let (with_icon, other): (Vec<_>, Vec<_>) =
-                            apps.iter().partition(|a| a.icon.is_some());
-                        app_grid(ui, "apps", &mut d.args.apps, &with_icon, meters);
-                        egui::CollapsingHeader::new(format!("Other processes ({})", other.len()))
-                            .show(ui, |ui| {
-                                app_grid(ui, "other", &mut d.args.apps, &other, meters);
-                            });
-                        // Selected apps that aren't running: shown so they can be deselected.
-                        let closed: Vec<AppEntry> = d
-                            .args
-                            .apps
-                            .iter()
-                            .filter(|b| !apps.iter().any(|a| a.bundle == **b))
-                            .map(|b| {
-                                let found = installed.get(b).cloned().flatten();
-                                AppEntry {
-                                    bundle: b.clone(),
-                                    name: found.as_ref().map_or_else(
-                                        || b.rsplit('.').next().unwrap_or(b).to_string(),
-                                        |(n, _)| n.clone(),
-                                    ),
-                                    playing: false,
-                                    icon: found.map(|(_, t)| t),
-                                    symbol: false,
-                                    meter: None,
-                                    note: Some("not running"),
-                                }
-                            })
-                            .collect();
-                        if !closed.is_empty() {
-                            ui.add_space(8.0);
-                            ui.strong("Closed apps");
-                            let closed: Vec<&AppEntry> = closed.iter().collect();
-                            app_grid(ui, "closed", &mut d.args.apps, &closed, meters);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.strong("Input devices (added as extra channels)");
-                    let inputs: Vec<&AppEntry> = inputs.iter().collect();
-                    app_grid(ui, "inputs", &mut d.args.devices, &inputs, meters);
-                });
-            });
-            if delete {
-                self.devices.remove(self.selected);
-                self.selected = self.selected.saturating_sub(1);
-            }
-            if refresh {
-                self.refresh(&ui.ctx().clone());
-            }
-        });
     }
 }
 
 // ponytail: a short fixed list; SpeechTranscriber.supportedLocales if people need more.
-const LANGS: [(&str, &str); 3] = [
+pub(crate) const LANGS: [(&str, &str); 3] = [
     ("", "System language"),
     ("es-ES", "Español"),
     ("en-US", "English"),
@@ -1506,39 +1480,6 @@ fn lang_name(id: &str) -> &'static str {
         .iter()
         .find(|(i, _)| *i == id)
         .map_or("System language", |(_, n)| n)
-}
-
-fn lang_picker(ui: &mut egui::Ui, lang: &mut String) {
-    for (id, name) in LANGS {
-        ui.selectable_value(lang, id.to_string(), name);
-    }
-}
-
-/// Start/stop recording `d`, showing how long it has been recording.
-fn record_button(
-    ui: &mut egui::Ui,
-    d: &mut Device,
-    dir: &str,
-    lang: &str,
-    error: &mut Option<String>,
-) {
-    let recording = d.rec.is_some();
-    let label = match &d.rec {
-        Some(r) => {
-            ui.ctx().request_repaint_after(Duration::from_secs(1)); // tick the timer
-            format!("■ Stop recording  {}", clock(r.elapsed()))
-        }
-        None => "● Record".into(),
-    };
-    let button = egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
-        .fill(if recording { CINNABAR } else { TANGERINE });
-    if ui
-        .add(button)
-        .on_hover_text("Save the device's audio as an MP3 in the Settings folder.")
-        .clicked()
-    {
-        *error = d.toggle_record(dir, lang).err();
-    }
 }
 
 /// `RECORDR_SHOT=<file.png>`: draw only the strip (see `strip::maybe_screenshot`).
@@ -1563,156 +1504,56 @@ fn register_login_item() -> bool {
         .is_ok()
 }
 
-const TILE: egui::Vec2 = egui::vec2(96.0, 96.0);
-
-/// Fixed-size tiles, as many columns as fit the width.
-fn app_grid(
-    ui: &mut egui::Ui,
-    id: &str,
-    list: &mut Vec<String>,
-    apps: &[&AppEntry],
-    meters: &HashMap<String, Option<Meter>>,
-) {
-    let gap = 6.0;
-    let cols = (((ui.available_width() + gap) / (TILE.x + gap)) as usize).max(1);
-    egui::Grid::new(id).spacing([gap, gap]).show(ui, |ui| {
-        for (i, a) in apps.iter().enumerate() {
-            let levels = a
-                .meter
-                .as_ref()
-                .and_then(|k| meters.get(k)?.as_ref())
-                .map(Meter::levels);
-            app_tile(ui, list, a, levels);
-            if (i + 1) % cols == 0 {
-                ui.end_row();
-            }
-        }
-    });
+/// The running app with a Dock icon whose bundle id is exactly `bundle`.
+fn regular_app(bundle: &str) -> Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>> {
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&objc2_foundation::NSString::from_str(bundle))
+        .iter()
+        .find(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
 }
 
-/// One toggle tile: big icon on top, name below (one line, ellipsized), highlighted when on.
-fn app_tile(ui: &mut egui::Ui, list: &mut Vec<String>, a: &AppEntry, levels: Option<[f32; 2]>) {
-    let on = list.iter().any(|x| *x == a.bundle);
-    let (rect, resp) = ui.allocate_exact_size(TILE, egui::Sense::click());
-    let resp = resp.on_hover_text(format!("{}\n{}", a.name, a.bundle));
-    if resp.clicked() {
-        if on {
-            list.retain(|x| *x != a.bundle);
-        } else {
-            list.push(a.bundle.clone());
+/// The app a process belongs to: the longest prefix of its bundle id (itself included) that
+/// `is_app` says is a running app with a Dock icon. "com.hnc.Discord.helper.Renderer" →
+/// "com.hnc.Discord". None for background processes with no such app.
+// ponytail: Safari plays through com.apple.WebKit.GPU, which no app id prefixes; it stays a row of its own.
+fn group_bundle(bundle: &str, mut is_app: impl FnMut(&str) -> bool) -> Option<&str> {
+    let mut id = bundle;
+    loop {
+        if is_app(id) {
+            return Some(id);
         }
-    }
-    let visuals = ui.visuals();
-    let (fill, text_color) = if on {
-        (visuals.selection.bg_fill, visuals.selection.stroke.color)
-    } else if resp.hovered() {
-        (visuals.widgets.hovered.weak_bg_fill, visuals.text_color())
-    } else {
-        (visuals.faint_bg_color, visuals.text_color())
-    };
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, fill);
-
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + 26.0),
-        egui::vec2(40.0, 40.0),
-    );
-    match &a.icon {
-        Some(t) if a.symbol => egui::Image::new(t)
-            .tint(text_color)
-            .paint_at(ui, icon_rect.shrink(4.0)),
-        Some(t) => egui::Image::new(t).paint_at(ui, icon_rect),
-        None => {
-            // No icon: a monogram so the grid stays uniform.
-            let letter = a.bundle.rsplit('.').next().unwrap_or("?");
-            let letter: String = letter.chars().take(1).collect::<String>().to_uppercase();
-            painter.circle_filled(icon_rect.center(), 18.0, visuals.widgets.inactive.bg_fill);
-            painter.text(
-                icon_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                letter,
-                egui::FontId::proportional(18.0),
-                text_color,
-            );
+        let (parent, _) = id.rsplit_once('.')?;
+        if !parent.contains('.') {
+            return None; // "com.apple" and the like aren't apps
         }
-    }
-    if a.playing {
-        painter.text(
-            rect.right_top() + egui::vec2(-8.0, 6.0),
-            egui::Align2::RIGHT_TOP,
-            "♪",
-            egui::FontId::proportional(13.0),
-            text_color,
-        );
-    }
-
-    let label = if a.icon.is_some() || a.symbol {
-        a.name.trim_end_matches(" (helper)")
-    } else {
-        a.bundle.rsplit('.').next().unwrap_or(&a.bundle)
-    };
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        label.to_string(),
-        egui::FontId::proportional(12.0),
-        text_color,
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(TILE.x - 8.0);
-    job.halign = egui::Align::Center;
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    painter.galley(
-        egui::pos2(rect.center().x, rect.top() + 50.0),
-        galley,
-        text_color,
-    );
-    if let Some(note) = a.note {
-        painter.text(
-            egui::pos2(rect.center().x, rect.top() + 66.0),
-            egui::Align2::CENTER_TOP,
-            note,
-            egui::FontId::proportional(10.0),
-            text_color.gamma_multiply(0.6),
-        );
-    }
-    if let Some(levels) = levels {
-        meter_bars(&painter, rect, levels, text_color);
+        id = parent;
     }
 }
 
-/// Two thin L/R bars along the tile's bottom edge: tangerine, then coral, cinnabar near 0 dB.
-fn meter_bars(painter: &egui::Painter, tile: egui::Rect, levels: [f32; 2], track: egui::Color32) {
-    for (i, level) in levels.into_iter().enumerate() {
-        let y = tile.bottom() - 14.0 + i as f32 * 6.0;
-        let bar = egui::Rect::from_min_size(
-            egui::pos2(tile.left() + 10.0, y),
-            egui::vec2(TILE.x - 20.0, 4.0),
-        );
-        painter.rect_filled(bar, 2.0, track.gamma_multiply(0.15));
-        let color = match level {
-            l if l > 0.95 => CINNABAR,
-            l if l > 0.8 => CORAL,
-            _ => TANGERINE,
-        };
-        let mut lit = bar;
-        lit.set_width(bar.width() * level);
-        painter.rect_filled(lit, 2.0, color);
-    }
+#[test]
+fn groups_helpers_under_their_app() {
+    let apps = ["com.hnc.Discord", "com.google.Chrome", "com.google.Chrome.canary", "com.spotify.client"];
+    let is_app = |b: &str| apps.contains(&b);
+    assert_eq!(group_bundle("com.hnc.Discord.helper.Renderer", is_app), Some("com.hnc.Discord"));
+    assert_eq!(group_bundle("com.google.Chrome.helper", is_app), Some("com.google.Chrome"));
+    assert_eq!(group_bundle("com.google.Chrome.canary.helper", is_app), Some("com.google.Chrome.canary"));
+    assert_eq!(group_bundle("com.spotify.client", is_app), Some("com.spotify.client"));
+    assert_eq!(group_bundle("com.apple.WebKit.GPU", is_app), None);
+    assert_eq!(group_bundle("coreaudiod", is_app), None);
 }
 
 /// The app owning this process: itself, or for helpers/extensions ("com.google.Chrome.helper")
-/// the running parent app found by trimming the bundle id. Bool = it's a helper.
+/// the running parent app found by trimming the bundle id.
 fn running_app(
     pid: i32,
     bundle: &str,
-) -> Option<(
-    objc2::rc::Retained<objc2_app_kit::NSRunningApplication>,
-    bool,
-)> {
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>> {
     use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::NSString;
     if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         && app.localizedName().is_some()
     {
-        return Some((app, false));
+        return Some(app);
     }
     let mut id = bundle;
     while let Some((parent, _)) = id.rsplit_once('.') {
@@ -1724,15 +1565,16 @@ fn running_app(
             &NSString::from_str(parent),
         );
         if let Some(app) = apps.iter().find(|a| a.localizedName().is_some()) {
-            return Some((app, true));
+            return Some(app);
         }
         id = parent;
     }
     None
 }
 
-/// Name and icon of an installed app that isn't running. Helper ids fall back to the parent app.
-fn installed_app(bundle: &str) -> Option<(String, egui::ColorImage)> {
+/// Bundle id, name and icon of an installed app that isn't running. Helper ids fall back to the
+/// parent app.
+fn installed_app(bundle: &str) -> Option<(String, String, egui::ColorImage)> {
     use objc2_foundation::NSString;
     let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
     let mut id = bundle;
@@ -1745,7 +1587,7 @@ fn installed_app(bundle: &str) -> Option<(String, egui::ColorImage)> {
     let path = url.path()?;
     let name = url.lastPathComponent()?.to_string();
     let name = name.trim_end_matches(".app").to_string();
-    Some((name, icon_image(&ws.iconForFile(&path), 64)?))
+    Some((id.to_string(), name, icon_image(&ws.iconForFile(&path), 64)?))
 }
 
 /// Rasterize the app's icon to px×px premultiplied RGBA.
@@ -1829,23 +1671,9 @@ fn icon_image(image: &objc2_app_kit::NSImage, px: usize) -> Option<egui::ColorIm
     Some(egui::ColorImage::from_rgba_premultiplied([px, px], bytes))
 }
 
-fn theme(dark: bool) -> egui::Theme {
-    if dark {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Perm {
-    #[default]
-    Unknown,
-    Granted,
-    Denied,
-}
-
 /// (label, TCC service, System Settings pane) for each permission recordr needs.
+pub(crate) const PERM_NAMES: [&str; 3] = [PERMS[0].0, PERMS[1].0, PERMS[2].0];
+
 const PERMS: [(&str, &str, &str); 3] = [
     (
         "Audio Capture",
@@ -1900,7 +1728,7 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 /// "Ctrl+Option+Shift+Cmd+R": readable, and parseable by `global_hotkey`.
-fn shortcut_name(key: egui::Key, m: egui::Modifiers) -> String {
+pub(crate) fn shortcut_name(key: egui::Key, m: egui::Modifiers) -> String {
     let mods = [
         (m.ctrl, "Ctrl"),
         (m.alt, "Option"),
@@ -1935,6 +1763,14 @@ fn install_cli() {
     let _ = std::process::Command::new("osascript")
         .args(["-e", &script])
         .spawn();
+}
+
+/// The clipboard's text (Paste: it reads it without the strip taking the keyboard).
+fn clipboard() -> String {
+    std::process::Command::new("pbpaste")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 fn open_settings(pane: &str) {
