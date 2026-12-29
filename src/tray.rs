@@ -1,7 +1,6 @@
 //! Menu bar icon (NSStatusItem) and the Dock-vs-menu-bar activation policy.
-//! Left click shows/hides the app; right (or ctrl) click opens the Open / Quit menu.
-//! Showing happens here directly (egui runs no frames while hidden); Quit sets a flag that
-//! `App::handle_window` turns into a normal close.
+//! Left click opens Devices in the strip (or folds it); right (or ctrl) click opens the
+//! Open / Quit menu. Both set a flag and wake egui; `App::logic` acts on it.
 
 use std::{
     cell::RefCell,
@@ -24,6 +23,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSSize, NSString};
 
 static QUIT: AtomicBool = AtomicBool::new(false);
+static OPEN: AtomicBool = AtomicBool::new(false);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
 thread_local! {
@@ -56,39 +56,26 @@ define_class!(
                         item.setMenu(None);
                     }
                 });
-            } else if app.isActive() && main_windows(&app).any(|w| w.isVisible()) {
-                hide();
             } else {
-                show();
+                OPEN.store(true, Relaxed);
+                wake();
             }
         }
 
         #[unsafe(method(open:))]
         fn open(&self, _sender: Option<&AnyObject>) {
-            // egui doesn't run frames while hidden, so show it from here.
-            show();
+            OPEN.store(true, Relaxed);
+            wake();
         }
 
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
-            // Show the window so egui runs a frame, sees the flag, and closes (saving state).
-            show();
+            // `logic` runs while nothing is shown, sees the flag, and closes (saving state).
             QUIT.store(true, Relaxed);
             wake();
         }
     }
 );
-
-/// Unhide the app and bring its window to the front.
-pub fn show() {
-    let mtm = MainThreadMarker::new().expect("main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    app.unhide(None);
-    for w in main_windows(&app) {
-        w.makeKeyAndOrderFront(None);
-    }
-    activate();
-}
 
 fn wake() {
     if let Some(ctx) = CTX.get() {
@@ -98,6 +85,11 @@ fn wake() {
 
 pub fn take_quit() -> bool {
     QUIT.swap(false, Relaxed)
+}
+
+/// The icon was clicked, or Open chosen: open Devices in the strip.
+pub fn take_open() -> bool {
+    OPEN.swap(false, Relaxed)
 }
 
 pub struct Tray {
@@ -199,32 +191,4 @@ pub fn set_dock(visible: bool) {
     };
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(policy);
-}
-
-/// Hide the whole app (like ⌘H): a Dock click or Open in the menu brings the window back.
-/// `hide:` does nothing for an Accessory app (menu bar only), so there the windows are ordered
-/// out instead. Not with a Dock icon: a Dock click unhides the app but wouldn't reorder them.
-pub fn hide() {
-    let mtm = MainThreadMarker::new().expect("main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    app.hide(None);
-    if app.activationPolicy() == NSApplicationActivationPolicy::Accessory {
-        for w in main_windows(&app) {
-            w.orderOut(None);
-        }
-    }
-}
-
-/// The app's windows except the strip, which shows and hides on its own.
-fn main_windows(app: &NSApplication) -> impl Iterator<Item = Retained<objc2_app_kit::NSWindow>> {
-    app.windows()
-        .into_iter()
-        .filter(|w| w.title().to_string() != crate::strip::TITLE)
-}
-
-/// Bring the app to the front (needed in Accessory mode, where it isn't activated by the Dock).
-pub fn activate() {
-    let mtm = MainThreadMarker::new().expect("main thread");
-    #[allow(deprecated)]
-    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 }

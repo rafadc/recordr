@@ -25,11 +25,11 @@ pub struct Meter {
 }
 
 impl Meter {
-    /// Meter every audio process with exactly this bundle id.
+    /// Meter every audio process whose bundle id starts with this one (an app and its helpers).
     pub fn app(bundle: &str) -> Result<Self, String> {
         let procs: Vec<_> = processes()
             .into_iter()
-            .filter(|p| p.bundle == bundle)
+            .filter(|p| p.bundle.starts_with(bundle))
             .map(|p| NSNumber::new_u32(p.id))
             .collect();
         if procs.is_empty() {

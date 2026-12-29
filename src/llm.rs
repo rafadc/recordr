@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 pub const KEYCHAIN_SERVICE: &str = "recordr.llm";
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Provider {
+    #[default]
     OllamaCloud,
     Ollama,
     OpenAi,
