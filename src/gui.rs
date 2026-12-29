@@ -176,6 +176,7 @@ struct App {
     record_dir: String, // setting: where Record saves MP3s; `~` allowed
     transcript_lang: String, // setting: live transcript locale id; "" = system language
     show_in: ShowIn, // setting: Dock icon, menu bar icon, or both
+    dock: bool,   // the Dock icon is shown now (not while the strip is over a full-screen app)
     tray: Option<Tray>, // the menu bar icon, when shown
     quitting: bool, // Quit from the menu bar: let the close through
     hotkeys: Option<Hotkeys>,
@@ -200,8 +201,8 @@ struct App {
     installed: HashMap<String, Option<(String, String, egui::TextureHandle)>>,
     last_refresh: Option<Instant>,
     root_hidden: bool, // the root window, hidden once the strip is up
-    demo_edits: Option<(strip::SettingsPage, String, String)>, // RECORDR_DEMO: typed text
-    was_active: bool,  // recordr was the active app at the last frame (a Dock click opens Devices)
+    demo_edits: Option<(strip::SettingsPage, String, String, String)>, // RECORDR_DEMO: typed text, shortcut
+    was_active: bool, // recordr was the active app at the last frame (a Dock click opens Devices)
     chosen: std::sync::Arc<std::sync::Mutex<Option<String>>>, // folder from Choose…
 }
 
@@ -509,7 +510,8 @@ impl App {
     }
 
     fn apply_show_in(&mut self, ctx: &egui::Context) {
-        tray::set_dock(self.show_in != ShowIn::MenuBar);
+        self.dock = self.show_in != ShowIn::MenuBar;
+        tray::set_dock(self.dock);
         if self.show_in == ShowIn::Dock {
             self.tray = None;
         } else if self.tray.is_none() {
@@ -628,6 +630,14 @@ impl App {
             || self.upload_result.is_some()
             || (self.speakr.enabled && !self.to_upload.is_empty());
         self.strip.tick(!recording && !asking);
+        // The Dock is hidden on a full-screen Space anyway: drop the icon there while the strip
+        // shows, or the strip can't show at all (see `strip::full_screen_space`).
+        let dock =
+            self.show_in != ShowIn::MenuBar && !(self.strip.shown && strip::full_screen_space());
+        if dock != self.dock {
+            self.dock = dock;
+            tray::set_dock(dock);
+        }
         if self.strip.shown {
             // Poll hover and clicks outside (an inactive app gets no mouse-moved events), and tick
             // the clock and the Stop countdown.
@@ -1140,9 +1150,11 @@ impl App {
         if let Some(name) = &demo {
             strip::demo(name, &mut view);
             // Keep what was typed into the fake pages, so typing can be tried in a demo.
-            if let Some((set, name, filter)) = self.demo_edits.take() {
+            if let Some((set, name, filter, shortcut)) = self.demo_edits.take() {
                 (view.set, view.dev.name, view.filter) = (set, name, filter);
+                view.dev.shortcut = shortcut;
             }
+            view.dev.capturing = self.capturing.is_some();
         }
         if shot_mode() {
             // eframe can't screenshot an immediate viewport: draw the strip in the main window.
@@ -1206,8 +1218,21 @@ impl App {
                 std::mem::take(&mut v.set),
                 std::mem::take(&mut v.dev.name),
                 std::mem::take(&mut v.filter),
+                std::mem::take(&mut v.dev.shortcut),
             ));
-            return; // fake data: clicks do nothing, typing stays
+            for a in acts {
+                match a {
+                    strip::Action::Capture => self.capturing = Some(0),
+                    strip::Action::Shortcut(s) => {
+                        if let (Some(s), Some(e)) = (s, &mut self.demo_edits) {
+                            e.3 = s;
+                        }
+                        self.capturing = None;
+                    }
+                    _ => {}
+                }
+            }
+            return; // fake data: other clicks do nothing
         }
         self.apply_page(&view, ctx);
         for a in acts {

@@ -25,7 +25,7 @@ Open recordr from Applications, Spotlight, or Raycast. The first time you open i
 
 ## Using it
 
-recordr has no window. It lives in **the strip under the camera**: a black band that hangs from the top of the screen, around the camera notch (or centered at the top on a display without one), above every app, full-screen calls included. Devices and Settings open inside it, and it grows downwards to show them. Click **Devices** in the strip, the menu bar icon, or recordr in the Dock to open it.
+recordr has no window. It lives in **the strip under the camera**: a black band that hangs from the top of the screen, around the camera notch (or centered at the top on a display without one), above every app, full-screen calls included (over a full-screen app, recordr's Dock icon goes away while the strip shows; the Dock is hidden there anyway). Devices and Settings open inside it, and it grows downwards to show them. Click **Devices** in the strip, the menu bar icon, or recordr in the Dock to open it.
 
 1. **Create a device.** In **Devices**, click **New device** and type its name (**Rename** changes it later).
 2. **Pick sources.** The selected device shows what's **In this device** and what's **Available**; click **Add** or **Remove**. **Filter sources** narrows the list.

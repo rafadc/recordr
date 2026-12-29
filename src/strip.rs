@@ -137,6 +137,22 @@ pub fn configure(w: &NSWindow) {
     w.setHasShadow(false);
 }
 
+/// Is the active Space another app's full screen? A Regular (Dock) app's windows can't show
+/// there, whatever their collection behavior; an Accessory app's can.
+// ponytail: private SkyLight calls (type 4 = full-screen Space); a fullscreen-window scan via
+// CGWindowList if they ever go away.
+pub fn full_screen_space() -> bool {
+    unsafe extern "C" {
+        fn CGSMainConnectionID() -> i32;
+        fn CGSGetActiveSpace(cid: i32) -> u64;
+        fn CGSSpaceGetType(cid: i32, space: u64) -> i32;
+    }
+    unsafe {
+        let cid = CGSMainConnectionID();
+        CGSSpaceGetType(cid, CGSGetActiveSpace(cid)) == 4
+    }
+}
+
 /// Where the strip hangs: a screen, and the camera notch on it if there is one.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Spot {
@@ -1554,7 +1570,9 @@ fn field(
     f: FontId,
 ) -> egui::Response {
     let id = egui::Id::unique(("strip-field", id));
-    let focused = ui.memory(|m| m.has_focus(id));
+    // Like `Response::has_focus`: egui keeps a widget's focus while its window is in the
+    // background, so without the window check a field stays white after the keyboard went back.
+    let focused = ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.focused);
     let (bg, fg, stroke) = if focused {
         (W, B, Stroke::NONE)
     } else {
