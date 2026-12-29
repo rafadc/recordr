@@ -200,6 +200,7 @@ struct App {
     installed: HashMap<String, Option<(String, String, egui::TextureHandle)>>,
     last_refresh: Option<Instant>,
     root_hidden: bool, // the root window, hidden once the strip is up
+    demo_edits: Option<(strip::SettingsPage, String, String)>, // RECORDR_DEMO: typed text
     was_active: bool,  // recordr was the active app at the last frame (a Dock click opens Devices)
     chosen: std::sync::Arc<std::sync::Mutex<Option<String>>>, // folder from Choose…
 }
@@ -1138,6 +1139,10 @@ impl App {
         let demo = std::env::var("RECORDR_DEMO").ok();
         if let Some(name) = &demo {
             strip::demo(name, &mut view);
+            // Keep what was typed into the fake pages, so typing can be tried in a demo.
+            if let Some((set, name, filter)) = self.demo_edits.take() {
+                (view.set, view.dev.name, view.filter) = (set, name, filter);
+            }
         }
         if shot_mode() {
             // eframe can't screenshot an immediate viewport: draw the strip in the main window.
@@ -1183,6 +1188,9 @@ impl App {
         let want = wants_keys || self.capturing.is_some();
         if want != self.strip.keyboard {
             self.strip.keyboard = want;
+            // The field picks its look before focus moves: draw once more, or an inactive strip
+            // keeps showing a white "typing" field after the keyboard went back.
+            ctx.request_repaint();
             if want {
                 if let Some(w) = strip::window() {
                     strip::take_keyboard(&w);
@@ -1193,7 +1201,13 @@ impl App {
             }
         }
         if demo.is_some() {
-            return; // fake data: clicks do nothing
+            let v = &mut view;
+            self.demo_edits = Some((
+                std::mem::take(&mut v.set),
+                std::mem::take(&mut v.dev.name),
+                std::mem::take(&mut v.filter),
+            ));
+            return; // fake data: clicks do nothing, typing stays
         }
         self.apply_page(&view, ctx);
         for a in acts {
